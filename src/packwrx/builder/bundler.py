@@ -206,9 +206,10 @@ def _run_pyinstaller(
     for exc in PYINSTALLER_EXCLUDES:
         cmd.extend(["--exclude-module", exc])
 
-    # Include PackWrx src root on pathex so PyInstaller always locates packwrx cleanly
+    # Include PackWrx source root on pathex when running from a source checkout
     src_root = Path(__file__).resolve().parents[2]
-    cmd.extend(["--paths", str(src_root)])
+    if src_root.name.lower() not in {"site-packages", "dist-packages"}:
+        cmd.extend(["--paths", str(src_root)])
     cmd.append(str(entry_script))
 
     proc = subprocess.run(cmd, check=False)
