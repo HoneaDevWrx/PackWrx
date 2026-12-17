@@ -38,31 +38,63 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: pytest -v
 
-      - name: Build & verify sample installer
+      - name: Build & verify sample + PackWrx self-installer
+        shell: pwsh
+        if: runner.os == 'Windows'
         run: |
           packwrx build examples/sample-app/packwrx.json --output-dir artifacts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -ExecutionPolicy Bypass -File scripts/publish-windows.ps1 -Version 1.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build & verify sample + PackWrx self-installer (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          packwrx build examples/sample-app/packwrx.json --output-dir artifacts
+          chmod +x scripts/publish-linux.sh
+          bash scripts/publish-linux.sh 1.0.0 linux-x64
+
       - name: Test silent install & uninstall (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $exe = Get-ChildItem artifacts/*.exe | Select-Object -First 1 -ExpandProperty FullName
+          $exe = Get-ChildItem artifacts/SampleApp-Setup-*.exe | Select-Object -First 1 -ExpandProperty FullName
           $target = Join-Path $env:RUNNER_TEMP "packwrx-e2e"
           $p = Start-Process -FilePath $exe -ArgumentList @('--silent', '--no-launch', '--dir', $target) -Wait -PassThru
-          if ($p.ExitCode -ne 0) { throw "Installer failed with $($p.ExitCode)" }
-          if (-not (Test-Path (Join-Path $target ".hdw-install.json"))) { throw "Missing receipt" }
+          if ($p.ExitCode -ne 0) { throw "Sample installer failed with $($p.ExitCode)" }
+          if (-not (Test-Path (Join-Path $target ".hdw-install.json"))) { throw "Missing sample receipt" }
           if (-not (Test-Path (Join-Path $target "hook-ran.txt"))) { throw "Missing hook marker" }
           $pu = Start-Process -FilePath (Join-Path $target "uninstall.exe") -ArgumentList @('--silent') -Wait -PassThru
-          if ($pu.ExitCode -ne 0) { throw "Uninstaller failed with $($pu.ExitCode)" }
+          if ($pu.ExitCode -ne 0) { throw "Sample uninstaller failed with $($pu.ExitCode)" }
           Start-Sleep -Seconds 5
-          if (Test-Path $target) { throw "Install directory was not cleanly removed: $target" }
+          if (Test-Path $target) { throw "Sample install directory was not cleanly removed: $target" }
+
+          $selfExe = Get-ChildItem artifacts/PackWrx-Setup-*.exe | Select-Object -First 1 -ExpandProperty FullName
+          $selfTarget = Join-Path $env:RUNNER_TEMP "packwrx-self-e2e"
+          $ps = Start-Process -FilePath $selfExe -ArgumentList @('--silent', '--no-launch', '--no-add-to-path', '--dir', $selfTarget) -Wait -PassThru
+          if ($ps.ExitCode -ne 0) { throw "PackWrx self-installer failed with $($ps.ExitCode)" }
+          if (-not (Test-Path (Join-Path $selfTarget ".hdw-install.json"))) { throw "Missing self receipt" }
+          if (-not (Test-Path (Join-Path $selfTarget "bin\packwrx.cmd"))) { throw "Missing bin/packwrx.cmd" }
+          $psu = Start-Process -FilePath (Join-Path $selfTarget "uninstall.exe") -ArgumentList @('--silent') -Wait -PassThru
+          if ($psu.ExitCode -ne 0) { throw "PackWrx self-uninstaller failed with $($psu.ExitCode)" }
+          Start-Sleep -Seconds 5
+          if (Test-Path $selfTarget) { throw "Self install directory was not cleanly removed: $selfTarget" }
 
       - name: Test silent install & uninstall (Linux)
         if: runner.os == 'Linux'
         run: |
-          RUN_BIN="$(ls artifacts/*.run | head -n 1)"
+          RUN_BIN="$(ls artifacts/sampleapp-installer-*.run | head -n 1)"
           TARGET="${RUNNER_TEMP}/packwrx-e2e"
           "$RUN_BIN" --silent --no-launch --dir "$TARGET"
           test -f "$TARGET/.hdw-install.json"
           test -f "$TARGET/hook-ran.txt"
           "$TARGET/uninstall" --silent
           test ! -d "$TARGET"
+
+          SELF_RUN="$(ls artifacts/packwrx-installer-*.run | head -n 1)"
+          SELF_TARGET="${RUNNER_TEMP}/packwrx-self-e2e"
+          "$SELF_RUN" --silent --no-launch --no-add-to-path --dir "$SELF_TARGET"
+          test -f "$SELF_TARGET/.hdw-install.json"
+          test -x "$SELF_TARGET/bin/packwrx"
+          "$SELF_TARGET/uninstall" --silent
+          test ! -d "$SELF_TARGET"

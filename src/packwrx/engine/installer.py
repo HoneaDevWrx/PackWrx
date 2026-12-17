@@ -259,6 +259,7 @@ class InstallEngine:
                     "}",
                     "Remove-Item (Join-Path $dir '.packwrx') -Recurse -Force",
                     "Remove-Item $receiptPath -Force",
+                    "Get-ChildItem -Path $dir -Recurse -Directory -Force | Sort-Object { $_.FullName.Length } -Descending | ForEach-Object { if (-not (Get-ChildItem -Path $_.FullName -Force)) { Remove-Item $_.FullName -Force } }",
                     "Start-Process cmd.exe -WindowStyle Hidden -ArgumentList \"/c ping 127.0.0.1 -n 3 >nul & del /f /q `\"$PSCommandPath`\" & rmdir `\"$dir`\"\"",
                     "",
                 ]),
@@ -299,6 +300,7 @@ class InstallEngine:
                 "PY",
                 "fi",
                 'rm -rf "$DIR/.packwrx" "$RECEIPT" "$DIR/' + f"{base_name}.sh" + '"',
+                'find "$DIR" -depth -type d -empty -delete 2>/dev/null || true',
                 'rmdir "$DIR" 2>/dev/null || true',
                 "",
             ]),
@@ -479,7 +481,7 @@ class UninstallEngine:
             for rel in receipt.files:
                 target = self.install_dir / rel
                 if target.is_file():
-                    if current_exe and target.resolve() == current_exe:
+                    if os.name == "nt" and current_exe and target.resolve() == current_exe:
                         continue
                     try:
                         target.unlink()

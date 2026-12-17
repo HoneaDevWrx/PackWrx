@@ -1,6 +1,10 @@
 # PackWrx — Modern Cross-Platform Python Installer Framework
 
-**PackWrx** is a pure-Python, Qt6 (`PySide6`) single-file installer framework for **Windows (`.exe`)** and **Linux (`.run`)**. Designed as a modern, developer-first replacement for legacy wizard tools like Inno Setup, PackWrx packages `.7z` (LZMA2) or `.zip` application payloads, custom themes, vector SVG/PNG/ICO branding, pre-install dependency checks, declarative custom wizard pages, Python install/uninstall hooks, and a matching standalone uninstaller into a single self-contained executable.
+**PackWrx** is a **100% free, open-source (MIT)**, pure-Python, Qt6 (`PySide6`) single-file installer framework for **Windows (`.exe`)** and **Linux (`.run`)**. Designed as a modern, developer-first replacement for legacy wizard tools like Inno Setup, PackWrx packages `.7z` (LZMA2) or `.zip` application payloads, custom themes, vector SVG/PNG/ICO branding, pre-install dependency checks, declarative custom wizard pages, Python install/uninstall hooks, and a matching standalone uninstaller into a single self-contained executable.
+
+- **Website & Direct Downloads:** [www.honeadevwrx.com/products/packwrx](https://www.honeadevwrx.com/products/packwrx) · [Direct Downloads](https://www.honeadevwrx.com/downloads#packwrx)
+- **Documentation Portal:** [docs.honeadevwrx.com/packwrx/](https://docs.honeadevwrx.com/packwrx/index.html)
+- **Public GitHub Repository:** `https://github.com/HoneaDevWrx/PackWrx`
 
 ---
 
@@ -18,9 +22,23 @@
 
 ---
 
-## Quick Start
+## Installing PackWrx
+
+### Option A: Official Standalone Installers & Portable Archives
+Download `PackWrx-Setup-<ver>-win-x64.exe`, `PackWrx-<ver>-win-x64-portable.zip`, `packwrx-installer-<ver>-linux-x64.run`, or `PackWrx-<ver>-linux-x64.tar.gz` from [www.honeadevwrx.com/downloads#packwrx](https://www.honeadevwrx.com/downloads#packwrx) or GitHub Releases.
+
+PackWrx self-installer builds support built-in SHA-256 self-updates and environment diagnostics:
+```bash
+packwrx doctor
+packwrx update check
+packwrx update install
+```
+
+### Option B: Install from Source (`pip`)
 
 ```bash
+pip install git+https://github.com/HoneaDevWrx/PackWrx.git
+# or for local development:
 pip install -e ".[dev]"
 
 # Initialize a starter manifest
@@ -34,6 +52,10 @@ packwrx preview ./my-app/packwrx.json
 
 # Build a single-file Windows .exe or Linux .run installer
 packwrx build ./my-app/packwrx.json --version 2026.12.16-1 --source-dir ./publish --output-dir ./dist
+
+# Build PackWrx's own Windows / Linux distributables locally
+powershell -ExecutionPolicy Bypass -File scripts/publish-windows.ps1 -Version 2026.12.16-1
+bash scripts/publish-linux.sh 2026.12.16-1 linux-x64
 ```
 
 ---

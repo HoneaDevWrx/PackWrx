@@ -43,9 +43,10 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://www.honeadevwrx.com"
-Documentation = "https://github.com/honeadevwrx/PackWrx"
-Repository = "https://github.com/honeadevwrx/PackWrx.git"
+Homepage = "https://www.honeadevwrx.com/products/packwrx"
+Documentation = "https://docs.honeadevwrx.com/packwrx/index.html"
+Repository = "https://github.com/HoneaDevWrx/PackWrx.git"
+Issues = "https://github.com/HoneaDevWrx/PackWrx/issues"
 
 [project.scripts]
 packwrx = "packwrx.cli:main"

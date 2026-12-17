@@ -10,6 +10,12 @@ from pathlib import Path
 from packwrx import __version__
 from packwrx.builder.bundler import build_installer
 from packwrx.engine.args import RuntimeArgs
+from packwrx.engine.updater import (
+    DEFAULT_DOWNLOADS_API,
+    check_for_updates,
+    detect_packwrx_install,
+    install_update,
+)
 from packwrx.schema.manifest import PackWrxManifest
 from packwrx.ui.wizard import run_gui_installer
 
@@ -84,6 +90,47 @@ def _cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_update(args: argparse.Namespace) -> int:
+    action = getattr(args, "action", "check") or "check"
+    api_url = getattr(args, "api_url", DEFAULT_DOWNLOADS_API) or DEFAULT_DOWNLOADS_API
+    if action == "install":
+        ok, msg = install_update(api_url=api_url)
+        stream = sys.stdout if ok else sys.stderr
+        print(msg, file=stream)
+        return 0 if ok else 1
+
+    res = check_for_updates(api_url=api_url)
+    print(f"Installed : v{res.current_version} ({res.install_kind})")
+    if res.latest_version:
+        print(f"Latest    : v{res.latest_version}")
+    print(res.message)
+    if res.status == "update_available" and res.asset:
+        print(f"Package   : {res.asset.file_name} ({res.asset.url})")
+        print("Run 'packwrx update install' to download, SHA-256 verify, and apply the update.")
+    return 0 if res.status != "error" else 1
+
+
+def _cmd_doctor(_args: argparse.Namespace) -> int:
+    import importlib.metadata
+
+    install_kind, install_dir, receipt = detect_packwrx_install()
+    ver_label = receipt.version if receipt and receipt.version else __version__
+    print(f"PackWrx     : v{ver_label} (package {__version__}, install={install_kind})")
+    if install_dir:
+        print(f"Install dir : {install_dir}")
+    print(f"Python      : {sys.version.split()[0]} ({sys.executable})")
+
+    all_ok = True
+    for mod in ("PySide6", "py7zr", "psutil", "pydantic", "PyInstaller"):
+        try:
+            ver = importlib.metadata.version(mod)
+            print(f"  [OK] {mod:<12} {ver}")
+        except Exception:
+            print(f"  [MISSING] {mod}")
+            all_ok = False
+    return 0 if all_ok else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="packwrx",
@@ -117,6 +164,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("directory", nargs="?", default=".", help="Target directory")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing packwrx.json")
     p_init.set_defaults(func=_cmd_init)
+
+    p_upd = sub.add_parser("update", help="Check for or install PackWrx updates from HoneaDevWrx")
+    p_upd.add_argument("action", nargs="?", choices=["check", "install"], default="check", help="Action: check or install")
+    p_upd.add_argument("--api-url", default=DEFAULT_DOWNLOADS_API, help="Override downloads API endpoint")
+    p_upd.set_defaults(func=_cmd_update)
+
+    p_doc = sub.add_parser("doctor", help="Inspect PackWrx runtime dependencies and installation state")
+    p_doc.set_defaults(func=_cmd_doctor)
 
     return parser
 

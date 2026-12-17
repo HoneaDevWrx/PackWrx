@@ -1,0 +1,100 @@
+{
+  "schema_version": 1,
+  "app": {
+    "id": "com.honeadevwrx.packwrx",
+    "name": "PackWrx",
+    "display_name": "PackWrx Installer Framework",
+    "version": "1.0.0",
+    "publisher": "HoneaDevWrx",
+    "publisher_url": "https://www.honeadevwrx.com/products/packwrx",
+    "support_url": "https://docs.honeadevwrx.com/packwrx/support.html",
+    "updates_url": "https://www.honeadevwrx.com/downloads#packwrx",
+    "docs_url": "https://docs.honeadevwrx.com/packwrx/index.html",
+    "tagline": "Modern Pure-Python Cross-Platform Installer Framework (MIT)",
+    "description": "Install the PackWrx CLI, Qt6 modern theme presets, PyInstaller bundler, custom page engine, and Python hook toolkit for building single-file Windows .exe and Linux .run application installers.",
+    "highlights": [
+      "Zero-UAC per-user install with clean 'packwrx' PATH registration",
+      "Modern Qt6 frameless wizard themes, SVG/ICO artwork & headless ANSI fallback",
+      "Supports .7z (LZMA2) & .zip payloads, custom JSON pages & Python install hooks",
+      "Built-in SHA-256 self-updates via 'packwrx update check' & 'packwrx update install'"
+    ],
+    "copyright": "Copyright (c) 2026 HoneaDevWrx. Released under the MIT License.",
+    "license_file": "../LICENSE",
+    "app_type": "cli"
+  },
+  "payload": {
+    "archive_format": "7z",
+    "compression_level": 5,
+    "main_executable": "bin/packwrx.cmd",
+    "linux_executable": "bin/packwrx",
+    "close_processes": []
+  },
+  "install": {
+    "windows_default_dir": "{localappdata}\\Programs\\PackWrx",
+    "linux_default_dir": "~/.local/share/packwrx",
+    "scope": "user",
+    "allow_custom_dir": true,
+    "shortcuts": {
+      "start_menu": false,
+      "desktop": false,
+      "linux_desktop_entry": false
+    },
+    "add_to_path": {
+      "enabled": true,
+      "default_checked": true,
+      "label": "Add 'packwrx' command (bin/) to your user PATH",
+      "subdirs": ["bin"]
+    },
+    "linux_bin_symlinks": [
+      {
+        "name": "packwrx",
+        "target": "bin/packwrx"
+      }
+    ],
+    "launch_after_install": {
+      "enabled": false,
+      "default_checked": false
+    },
+    "autoupdate_relaunch": false,
+    "cleanup_legacy_inno": false
+  },
+  "dependencies": [
+    {
+      "id": "python-win",
+      "name": "Python 3.11+ Runtime (required on first run to initialize .venv)",
+      "platform": "windows",
+      "kind": "command",
+      "target": "python",
+      "min_version": "3.11",
+      "required": false,
+      "install_hint": "Install Python 3.11+ from https://www.python.org/downloads/ (ensure python.exe is in PATH)."
+    },
+    {
+      "id": "python-linux",
+      "name": "Python 3.11+ Runtime (python3 + python3-venv)",
+      "platform": "linux",
+      "kind": "command",
+      "target": "python3",
+      "min_version": "3.11",
+      "required": false,
+      "install_hint": "Install Python 3.11+ and venv module (e.g. sudo apt install python3 python3-venv)."
+    }
+  ],
+  "theme": {
+    "preset": "honeadevwrx"
+  },
+  "branding": {
+    "icon": "../assets/packwrx-icon.svg",
+    "logo": "../assets/packwrx-icon.svg",
+    "show_publisher_footer": true,
+    "footer_text": "HoneaDevWrx · honeadevwrx.com · MIT Open Source",
+    "footer_url": "https://www.honeadevwrx.com/products/packwrx"
+  },
+  "hooks": {
+    "script": "hooks/packwrx_self_hooks.py"
+  },
+  "uninstaller": {
+    "mode": "gui",
+    "executable_name": "uninstall"
+  }
+}

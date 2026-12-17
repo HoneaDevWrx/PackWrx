@@ -1,0 +1,276 @@
+"""Built-in HTTPS self-update checker and installer runner for PackWrx."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import ssl
+import subprocess
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from packwrx import __version__
+from packwrx.engine.receipt import InstallReceipt
+
+DEFAULT_DOWNLOADS_API = "https://www.honeadevwrx.com/api/downloads?product=packwrx"
+
+
+@dataclass(frozen=True, slots=True)
+class RemoteAsset:
+    """Downloadable asset metadata returned by GET /api/downloads."""
+
+    file_name: str
+    url: str
+    size_bytes: int
+    sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class UpdateCheckResult:
+    """Result of checking for a newer PackWrx release."""
+
+    status: str  # "up_to_date" | "update_available" | "unavailable" | "error"
+    current_version: str
+    latest_version: str | None = None
+    asset: RemoteAsset | None = None
+    release_notes_url: str | None = None
+    message: str = ""
+    install_kind: str = "portable"  # "packwrx" | "portable"
+    install_dir: Path | None = None
+
+
+def parse_version_key(raw: str | None) -> tuple[tuple[int, ...], str]:
+    """Parse CalVer (YYYY.MM.DD-N) or SemVer (X.Y.Z) into comparable sort keys."""
+    if not raw:
+        return ((0,), "")
+    clean = raw.strip().lstrip("vV")
+    prerelease = ""
+    # Treat alphabetic suffix (e.g. -rc.1) as prerelease; numeric suffix (-1) is CalVer build number.
+    m = re.match(r"^([0-9]+(?:\.[0-9]+)*(?:-[0-9]+)?)(.*)$", clean)
+    if m:
+        core, tail = m.group(1), m.group(2).strip("-")
+        nums = tuple(int(p) for p in re.findall(r"\d+", core))
+        prerelease = tail
+    else:
+        nums = tuple(int(p) for p in re.findall(r"\d+", clean))
+    return (nums or (0,), prerelease)
+
+
+def is_newer_version(current: str, candidate: str) -> bool:
+    """Return True if candidate version is strictly newer than current."""
+    cur_nums, cur_pre = parse_version_key(current)
+    cand_nums, cand_pre = parse_version_key(candidate)
+    max_len = max(len(cur_nums), len(cand_nums))
+    cur_pad = cur_nums + (0,) * (max_len - len(cur_nums))
+    cand_pad = cand_nums + (0,) * (max_len - len(cand_nums))
+    if cand_pad != cur_pad:
+        return cand_pad > cur_pad
+    if bool(cur_pre) != bool(cand_pre):
+        return bool(cur_pre) and not bool(cand_pre)
+    return cand_pre > cur_pre
+
+
+def detect_packwrx_install(search_roots: list[Path] | None = None) -> tuple[str, Path | None, InstallReceipt | None]:
+    """Detect whether the running PackWrx installation came from a PackWrx setup receipt."""
+    candidates: list[Path] = []
+    if search_roots:
+        candidates.extend(search_roots)
+    env_home = os.environ.get("PACKWRX_HOME")
+    if env_home:
+        candidates.append(Path(env_home))
+
+    pkg_dir = Path(__file__).resolve().parents[3]
+    candidates.extend([pkg_dir, pkg_dir.parent, pkg_dir.parent.parent, Path.cwd()])
+
+    seen: set[Path] = set()
+    for base in candidates:
+        try:
+            resolved = base.resolve()
+        except OSError:
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        receipt = InstallReceipt.load(resolved)
+        if receipt and receipt.appId == "com.honeadevwrx.packwrx":
+            return ("packwrx", resolved, receipt)
+    return ("portable", None, None)
+
+
+def _validate_https_url(url: str) -> None:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise ValueError(f"Refusing non-HTTPS update URL: {url}")
+
+
+def _parse_asset(raw: Any) -> RemoteAsset | None:
+    if not isinstance(raw, dict):
+        return None
+    name = str(raw.get("fileName") or "").strip()
+    url = str(raw.get("url") or "").strip()
+    sha = str(raw.get("sha256") or "").strip().lower()
+    size = int(raw.get("sizeBytes") or 0)
+    if not name or not url or not sha or len(sha) != 64:
+        return None
+    _validate_https_url(url)
+    return RemoteAsset(file_name=name, url=url, size_bytes=max(0, size), sha256=sha)
+
+
+def check_for_updates(
+    current_version: str | None = None,
+    api_url: str = DEFAULT_DOWNLOADS_API,
+    platform_name: str | None = None,
+    timeout_sec: float = 15.0,
+) -> UpdateCheckResult:
+    """Query the HoneaDevWrx downloads manifest endpoint for newer PackWrx builds."""
+    install_kind, install_dir, receipt = detect_packwrx_install()
+    cur_ver = current_version or (receipt.version if receipt and receipt.version else __version__)
+    plat = platform_name or ("windows" if os.name == "nt" else "linux")
+
+    try:
+        _validate_https_url(api_url)
+        req = urllib.request.Request(
+            api_url,
+            headers={"Accept": "application/json", "User-Agent": f"PackWrx/{cur_ver}"},
+        )
+        ctx = ssl.create_default_context()
+        with urllib.request.urlopen(req, timeout=timeout_sec, context=ctx) as resp:
+            if resp.status != 200:
+                return UpdateCheckResult(
+                    status="error",
+                    current_version=cur_ver,
+                    message=f"Update server returned HTTP {resp.status}.",
+                    install_kind=install_kind,
+                    install_dir=install_dir,
+                )
+            payload = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.URLError as exc:
+        return UpdateCheckResult(
+            status="error",
+            current_version=cur_ver,
+            message=f"Unable to reach update server: {exc.reason}",
+            install_kind=install_kind,
+            install_dir=install_dir,
+        )
+    except Exception as exc:
+        return UpdateCheckResult(
+            status="error",
+            current_version=cur_ver,
+            message=f"Failed checking for updates: {exc}",
+            install_kind=install_kind,
+            install_dir=install_dir,
+        )
+
+    release = payload.get("release") if isinstance(payload, dict) else None
+    if not payload or not payload.get("configured") or not isinstance(release, dict):
+        return UpdateCheckResult(
+            status="unavailable",
+            current_version=cur_ver,
+            message="No direct-download PackWrx release is currently published on the server.",
+            install_kind=install_kind,
+            install_dir=install_dir,
+        )
+
+    latest_ver = str(release.get("version") or "").strip()
+    notes_url = release.get("releaseNotesUrl")
+    assets = release.get("assets") or {}
+    preferred_key = "windowsInstaller" if plat == "windows" else "linuxInstaller"
+    fallback_key = "windowsPortable" if plat == "windows" else "linuxTarGz"
+    selected = _parse_asset(assets.get(preferred_key)) or _parse_asset(assets.get(fallback_key))
+
+    if not latest_ver:
+        return UpdateCheckResult(
+            status="unavailable",
+            current_version=cur_ver,
+            message="Update manifest did not include a release version.",
+            install_kind=install_kind,
+            install_dir=install_dir,
+        )
+
+    if not is_newer_version(cur_ver, latest_ver):
+        return UpdateCheckResult(
+            status="up_to_date",
+            current_version=cur_ver,
+            latest_version=latest_ver,
+            asset=selected,
+            release_notes_url=notes_url,
+            message=f"PackWrx {cur_ver} is up to date.",
+            install_kind=install_kind,
+            install_dir=install_dir,
+        )
+
+    return UpdateCheckResult(
+        status="update_available",
+        current_version=cur_ver,
+        latest_version=latest_ver,
+        asset=selected,
+        release_notes_url=notes_url,
+        message=f"PackWrx {latest_ver} is available (installed: {cur_ver}).",
+        install_kind=install_kind,
+        install_dir=install_dir,
+    )
+
+
+def download_and_verify_asset(asset: RemoteAsset, dest_dir: Path | None = None, timeout_sec: float = 120.0) -> Path:
+    """Download a release asset over HTTPS and verify its SHA-256 digest."""
+    _validate_https_url(asset.url)
+    target_dir = dest_dir or (Path(tempfile.gettempdir()) / "HoneaDevWrxUpdates" / "packwrx")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = Path(asset.file_name).name
+    dest_path = target_dir / safe_name
+
+    req = urllib.request.Request(asset.url, headers={"User-Agent": f"PackWrx/{__version__}"})
+    ctx = ssl.create_default_context()
+    digest = hashlib.sha256()
+    with urllib.request.urlopen(req, timeout=timeout_sec, context=ctx) as resp, dest_path.open("wb") as out:
+        while chunk := resp.read(1024 * 64):
+            out.write(chunk)
+            digest.update(chunk)
+
+    actual_sha = digest.hexdigest().lower()
+    if actual_sha != asset.sha256.lower():
+        dest_path.unlink(missing_ok=True)
+        raise ValueError(
+            f"SHA-256 verification failed for {safe_name}: expected {asset.sha256}, got {actual_sha}"
+        )
+
+    if os.name != "nt":
+        os.chmod(dest_path, 0o755)
+
+    return dest_path
+
+
+def install_update(
+    current_version: str | None = None,
+    api_url: str = DEFAULT_DOWNLOADS_API,
+) -> tuple[bool, str]:
+    """Check, download, SHA-256 verify, and apply a PackWrx installer update."""
+    res = check_for_updates(current_version=current_version, api_url=api_url)
+    if res.status != "update_available":
+        return (res.status == "up_to_date", res.message)
+    if res.asset is None:
+        return (False, f"{res.message} Download from {res.release_notes_url or 'https://www.honeadevwrx.com/downloads#packwrx'}.")
+
+    if not res.asset.file_name.lower().endswith((".exe", ".run")):
+        return (
+            False,
+            f"Latest release ({res.latest_version}) has no self-updating installer asset yet. "
+            f"Visit {res.release_notes_url or 'https://www.honeadevwrx.com/downloads#packwrx'}.",
+        )
+
+    downloaded = download_and_verify_asset(res.asset)
+    args = [str(downloaded), "--silent", "--close-apps", "--no-restart", "--autoupdate"]
+    if res.install_dir:
+        args.extend(["--dir", str(res.install_dir)])
+
+    proc = subprocess.run(args, check=False)
+    if proc.returncode != 0:
+        return (False, f"Installer exited with code {proc.returncode}.")
+    return (True, f"Updated PackWrx cleanly to {res.latest_version}.")

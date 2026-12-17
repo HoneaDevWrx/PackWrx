@@ -210,7 +210,13 @@ def create_windows_shortcut(
         f"{icon_stmt} "
         "$s.Save()"
     )
-    proc = subprocess.run([ps, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        [ps, "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True,
+        text=True,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        check=False,
+    )
     if proc.returncode != 0:
         raise RuntimeError(f"Failed creating shortcut {lnk_path}: {proc.stderr.strip()}")
     return lnk_path
@@ -330,11 +336,13 @@ def install_linux_desktop_integration(
         apps_dir = Path.home() / ".local" / "share" / "applications"
         apps_dir.mkdir(parents=True, exist_ok=True)
         desktop_path = apps_dir / f"{desktop_id}.desktop"
-        exec_cmd = (
-            f"{manifest.install.linux_bin_symlinks[0].name} %F"
+        exec_target = (
+            local_bin / manifest.install.linux_bin_symlinks[0].name
             if manifest.install.linux_bin_symlinks
-            else f'"{main_linux_path}" %F'
+            else main_linux_path
         )
+        exec_str = f'"{exec_target}"' if " " in str(exec_target) else str(exec_target)
+        exec_cmd = f"{exec_str} %F"
         categories = ";".join(de.categories) + (";" if de.categories else "")
         lines = [
             "[Desktop Entry]",
