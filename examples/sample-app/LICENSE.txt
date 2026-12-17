@@ -1,0 +1,3 @@
+Example Software License
+
+Permission is granted to evaluate this sample PackWrx bundle.

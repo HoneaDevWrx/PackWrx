@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "packwrx"
+version = "1.0.0"
+description = "Modern, Pure-Python cross-platform installer framework with JSON manifests, custom Qt6 themes, custom pages, Python install hooks, and single-file bundling for Windows and Linux."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [
+  { name = "HoneaDevWrx", email = "support@honeadevwrx.com" }
+]
+keywords = ["installer", "packaging", "pyside6", "qt6", "windows", "linux", "self-extracting", "pyinstaller"]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Environment :: Win32 (MS Windows)",
+  "Environment :: X11 Applications :: Qt",
+  "Intended Audience :: Developers",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Software Development :: Build Tools",
+  "Topic :: System :: Installation/Setup",
+]
+dependencies = [
+  "PySide6-Essentials>=6.7",
+  "PySide6-Addons>=6.7",
+  "py7zr>=0.22",
+  "psutil>=5.9",
+  "pydantic>=2.6",
+  "pyinstaller>=6.10",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+]
+
+[project.urls]
+Homepage = "https://www.honeadevwrx.com"
+Documentation = "https://github.com/honeadevwrx/PackWrx"
+Repository = "https://github.com/honeadevwrx/PackWrx.git"
+
+[project.scripts]
+packwrx = "packwrx.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

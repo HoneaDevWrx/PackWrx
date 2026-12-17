@@ -1,0 +1,41 @@
+"""Schema package for PackWrx."""
+
+from packwrx.schema.manifest import (
+    AddToPathConfig,
+    AppMetadata,
+    BrandingConfig,
+    CustomFieldConfig,
+    CustomPageConfig,
+    DependencyRule,
+    DesktopEntryConfig,
+    HooksConfig,
+    InstallConfig,
+    LaunchAfterInstallConfig,
+    LinuxBinSymlink,
+    PackageComponent,
+    PackWrxManifest,
+    PayloadConfig,
+    ShortcutsConfig,
+    ThemeConfig,
+    UninstallerConfig,
+)
+
+__all__ = [
+    "AddToPathConfig",
+    "AppMetadata",
+    "BrandingConfig",
+    "CustomFieldConfig",
+    "CustomPageConfig",
+    "DependencyRule",
+    "DesktopEntryConfig",
+    "HooksConfig",
+    "InstallConfig",
+    "LaunchAfterInstallConfig",
+    "LinuxBinSymlink",
+    "PackageComponent",
+    "PackWrxManifest",
+    "PayloadConfig",
+    "ShortcutsConfig",
+    "ThemeConfig",
+    "UninstallerConfig",
+]

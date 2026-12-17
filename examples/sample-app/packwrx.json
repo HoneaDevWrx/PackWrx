@@ -1,0 +1,94 @@
+{
+  "schema_version": 1,
+  "app": {
+    "id": "com.honeadevwrx.sampleapp",
+    "name": "SampleApp",
+    "display_name": "SampleApp Studio",
+    "version": "2026.12.16-1",
+    "publisher": "HoneaDevWrx",
+    "publisher_url": "https://www.honeadevwrx.com",
+    "docs_url": "https://docs.honeadevwrx.com",
+    "tagline": "Modern developer application packaged with PackWrx",
+    "description": "Demonstrates themes, custom JSON pages, dependency checks, and Python install hooks.",
+    "highlights": [
+      "Zero-UAC per-user installation",
+      "LZMA2 7-Zip compressed single-file bundle",
+      "Customizable wizard pages & Python hooks"
+    ],
+    "license_file": "LICENSE.txt"
+  },
+  "payload": {
+    "source_dir": "payload_src",
+    "archive_format": "7z",
+    "main_executable": "sample-app.bat",
+    "linux_executable": "sample-app.sh"
+  },
+  "install": {
+    "windows_default_dir": "{localappdata}\\Programs\\SampleApp",
+    "linux_default_dir": "~/.local/share/sampleapp",
+    "shortcuts": {
+      "start_menu": false,
+      "desktop": false,
+      "linux_desktop_entry": false
+    },
+    "add_to_path": {
+      "enabled": true,
+      "default_checked": false
+    },
+    "launch_after_install": {
+      "enabled": true,
+      "default_checked": false
+    }
+  },
+  "dependencies": [
+    {
+      "id": "python-check",
+      "name": "Python Interpreter",
+      "platform": "all",
+      "kind": "command",
+      "target": "python",
+      "required": false,
+      "install_hint": "Install Python 3.11+ if using plugin scripts"
+    }
+  ],
+  "theme": {
+    "preset": "honeadevwrx"
+  },
+  "branding": {
+    "icon": "logo.svg",
+    "logo": "logo.svg",
+    "show_publisher_footer": true,
+    "footer_text": "HoneaDevWrx · honeadevwrx.com",
+    "footer_url": "https://www.honeadevwrx.com"
+  },
+  "custom_pages": [
+    {
+      "id": "prefs",
+      "title": "Preferences",
+      "subtitle": "Configure your default SampleApp profile.",
+      "position": "after_options",
+      "fields": [
+        {
+          "id": "profile",
+          "type": "select",
+          "label": "Default Workspace Profile",
+          "options": ["Standard", "Compact", "Developer"],
+          "default": "Standard"
+        },
+        {
+          "id": "enable_tips",
+          "type": "checkbox",
+          "label": "Show startup tips",
+          "default": true
+        }
+      ]
+    }
+  ],
+  "hooks": {
+    "script": "hooks.py"
+  },
+  "uninstaller": {
+    "mode": "gui",
+    "executable_name": "uninstall"
+  }
+}

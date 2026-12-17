@@ -1,0 +1,21 @@
+# Python / PackWrx
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+build/
+dist/
+*.spec
+.venv/
+venv/
+.pytest_cache/
+artifacts/
+*.exe
+*.run
+*.7z
+*.zip
+*.ico
+.coverage
+htmlcov/
