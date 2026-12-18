@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 @dataclass(slots=True)
 class RuntimeArgs:
-    """Parsed installer/uninstaller runtime CLI options."""
+    """Parsed installer/uninstaller/updater runtime CLI options."""
 
     silent: bool = False
     autoupdate: bool = False
@@ -17,12 +17,34 @@ class RuntimeArgs:
     install_dir: str | None = None
     add_to_path: bool | None = None
     desktop_shortcut: bool | None = None
+    scope: str | None = None
+    replace_existing: bool | None = None
+    enable_auto_update: bool | None = None
     uninstall: bool = False
     headless: bool = False
     capture_screenshots: str | None = None
     show_version: bool = False
     show_help: bool = False
     manifest_override: str | None = None
+
+    # Updater / maintenance flags
+    check_updates: bool = False
+    apply_update: bool = False
+    update_ui: bool = False
+    scheduled: bool = False
+    notify: bool = False
+    output_json: bool = False
+    status: bool = False
+
+    # Online authentication flags
+    remote_user: str | None = None
+    remote_pass_env: str | None = None
+    remote_pass_stdin: bool = False
+    remote_key_env: str | None = None
+
+    # Elevation handoff flags
+    resume_state: str | None = None
+    elevated_relaunch: bool = False
 
 
 def parse_runtime_args(argv: list[str]) -> RuntimeArgs:
@@ -55,13 +77,70 @@ def parse_runtime_args(argv: list[str]) -> RuntimeArgs:
             parsed.desktop_shortcut = True
         elif low in ("--no-desktop-shortcut",):
             parsed.desktop_shortcut = False
+        elif low in ("--all-users", "--global"):
+            parsed.scope = "machine"
+        elif low in ("--per-user",):
+            parsed.scope = "user"
+        elif low.startswith("--scope="):
+            val = arg.split("=", 1)[1].strip('"').lower()
+            if val in ("user", "machine"):
+                parsed.scope = val
+        elif low == "--scope" and i + 1 < len(argv):
+            i += 1
+            val = argv[i].strip('"').lower()
+            if val in ("user", "machine"):
+                parsed.scope = val
+        elif low in ("--replace-existing", "--yes", "-y"):
+            parsed.replace_existing = True
+        elif low in ("--no-replace",):
+            parsed.replace_existing = False
+        elif low in ("--auto-update",):
+            parsed.enable_auto_update = True
+        elif low in ("--no-auto-update",):
+            parsed.enable_auto_update = False
+        elif low in ("--check-updates",):
+            parsed.check_updates = True
+        elif low in ("--apply-update",):
+            parsed.apply_update = True
+        elif low in ("--update-ui",):
+            parsed.update_ui = True
+        elif low in ("--scheduled",):
+            parsed.scheduled = True
+        elif low in ("--notify",):
+            parsed.notify = True
+        elif low in ("--json",):
+            parsed.output_json = True
+        elif low in ("--status",):
+            parsed.status = True
+        elif low == "--remote-pass-stdin":
+            parsed.remote_pass_stdin = True
+        elif low.startswith("--remote-user="):
+            parsed.remote_user = arg.split("=", 1)[1].strip('"')
+        elif low == "--remote-user" and i + 1 < len(argv):
+            i += 1
+            parsed.remote_user = argv[i].strip('"')
+        elif low.startswith("--remote-pass-env="):
+            parsed.remote_pass_env = arg.split("=", 1)[1].strip('"')
+        elif low == "--remote-pass-env" and i + 1 < len(argv):
+            i += 1
+            parsed.remote_pass_env = argv[i].strip('"')
+        elif low.startswith("--remote-key-env="):
+            parsed.remote_key_env = arg.split("=", 1)[1].strip('"')
+        elif low == "--remote-key-env" and i + 1 < len(argv):
+            i += 1
+            parsed.remote_key_env = argv[i].strip('"')
+        elif low.startswith("--resume-state="):
+            parsed.resume_state = arg.split("=", 1)[1].strip('"')
+        elif low == "--resume-state" and i + 1 < len(argv):
+            i += 1
+            parsed.resume_state = argv[i].strip('"')
+        elif low == "--elevated-relaunch":
+            parsed.elevated_relaunch = True
         elif low in ("-v", "--version"):
             parsed.show_version = True
         elif low in ("-h", "--help", "/?"):
             parsed.show_help = True
-        elif low.startswith("--dir="):
-            parsed.install_dir = arg.split("=", 1)[1].strip('"')
-        elif low.startswith("/dir="):
+        elif low.startswith("--dir=") or low.startswith("/dir="):
             parsed.install_dir = arg.split("=", 1)[1].strip('"')
         elif low == "--dir" and i + 1 < len(argv):
             i += 1

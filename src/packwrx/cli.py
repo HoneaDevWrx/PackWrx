@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
-import os
+import datetime
+import json
 import sys
 from pathlib import Path
 
 from packwrx import __version__
 from packwrx.builder.bundler import build_installer
+from packwrx.engine.archive import compute_sha256, create_archive_from_dir
 from packwrx.engine.args import RuntimeArgs
 from packwrx.engine.updater import (
     DEFAULT_DOWNLOADS_API,
@@ -31,9 +33,9 @@ STARTER_MANIFEST = """{
     "tagline": "Modern desktop application",
     "description": "Installed cleanly with PackWrx.",
     "highlights": [
-      "Zero-UAC per-user installation",
+      "Supports Per-User and Global System (UAC / pkexec) installation",
       "Clean Start Menu, Desktop & PATH integration",
-      "Built-in modern uninstaller"
+      "Built-in modern uninstaller and online updater"
     ]
   },
   "payload": {
@@ -66,6 +68,9 @@ def _cmd_build(args: argparse.Namespace) -> int:
         platform_override=args.platform,
         uninstaller_mode_override=args.uninstaller,
         keep_workdir=args.keep_workdir,
+        online_override=True if args.online else None,
+        scope_override=args.scope,
+        allow_scope_selection_override=True if args.allow_scope_selection else None,
     )
     print(f"Built PackWrx installer: {out}")
     return 0
@@ -110,6 +115,114 @@ def _cmd_update(args: argparse.Namespace) -> int:
     return 0 if res.status != "error" else 1
 
 
+def _cmd_archive(args: argparse.Namespace) -> int:
+    src_dir = Path(args.source_dir).resolve()
+    if not src_dir.is_dir():
+        print(f"Source directory not found: {src_dir}", file=sys.stderr)
+        return 1
+    out_file = Path(args.output_file).resolve()
+    created = create_archive_from_dir(
+        src_dir,
+        out_file,
+        archive_format=args.format,
+        compression_level=args.level,
+    )
+    sha = compute_sha256(created)
+    print(f"Created payload archive: {created} ({created.stat().st_size} bytes, sha256={sha})")
+    return 0
+
+
+def _cmd_repo_manifest(args: argparse.Namespace) -> int:
+    assets_dir = Path(args.assets_dir).resolve()
+    if not assets_dir.is_dir():
+        print(f"Assets directory not found: {assets_dir}", file=sys.stderr)
+        return 1
+
+    base = (args.base_url or "").strip().rstrip("/")
+    version = args.version.strip().lstrip("vV")
+    fmt = args.format
+    out_path = Path(args.output).resolve() if args.output else (assets_dir / "latest.json")
+
+    files = sorted(
+        p for p in assets_dir.iterdir()
+        if p.is_file() and p.name not in (out_path.name, "latest.json")
+    )
+
+    def _describe(p: Path) -> dict[str, object]:
+        loc = f"{base}/{p.name}" if base else p.name
+        return {
+            "fileName": p.name,
+            "url": loc,
+            "path": p.name,
+            "sizeBytes": p.stat().st_size,
+            "sha256": compute_sha256(p),
+        }
+
+    def _find(pred) -> dict[str, object] | None:
+        for p in files:
+            if pred(p.name.lower()):
+                return _describe(p)
+        return None
+
+    win_payload = _find(lambda n: "linux" not in n and ("win" in n or "windows" in n) and n.endswith(".7z"))
+    win_zip = _find(lambda n: "linux" not in n and ("win" in n or n.endswith("-portable.zip")) and n.endswith(".zip"))
+    win_online_inst = _find(lambda n: "online" in n and n.endswith(".exe"))
+    win_inst = _find(lambda n: "online" not in n and n.endswith(".exe"))
+
+    lin_payload = _find(lambda n: "linux" in n and n.endswith(".7z"))
+    lin_tar = _find(lambda n: "linux" in n and n.endswith((".tar.gz", ".tgz")))
+    lin_online_inst = _find(lambda n: "online" in n and n.endswith(".run"))
+    lin_inst = _find(lambda n: "online" not in n and n.endswith(".run"))
+
+    win_archive = win_payload or win_zip
+    lin_archive = lin_payload or lin_tar
+    now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    if fmt == "hdw_downloads":
+        payload: dict[str, object] = {
+            "schemaVersion": 1,
+            "product": args.product or "app",
+            "version": version,
+            "publishedAtUtc": now_utc,
+            "releaseNotesUrl": args.release_notes_url,
+            "assets": {
+                "windowsOnlineInstaller": win_online_inst,
+                "windowsInstaller": win_inst,
+                "windowsPayload": win_payload,
+                "windowsPortable": win_zip,
+                "linuxOnlineInstaller": lin_online_inst,
+                "linuxInstaller": lin_inst,
+                "linuxPayload": lin_payload,
+                "linuxTarGz": lin_tar,
+                "checksums": _find(lambda n: n == "sha256sums.txt"),
+            },
+        }
+    else:
+        payload = {
+            "schemaVersion": 1,
+            "version": version,
+            "publishedAtUtc": now_utc,
+            "releaseNotesUrl": args.release_notes_url,
+            "platforms": {
+                "windows": {
+                    "archive": win_archive,
+                    "installer": win_inst or win_online_inst,
+                    "onlineInstaller": win_online_inst,
+                },
+                "linux": {
+                    "archive": lin_archive,
+                    "installer": lin_inst or lin_online_inst,
+                    "onlineInstaller": lin_online_inst,
+                },
+            },
+        }
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    print(f"Generated PackWrx remote release manifest ({fmt}): {out_path}")
+    return 0
+
+
 def _cmd_doctor(_args: argparse.Namespace) -> int:
     import importlib.metadata
 
@@ -152,6 +265,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_bld.add_argument("--output-name", default=None, help="Exact output executable filename")
     p_bld.add_argument("--platform", choices=["windows", "linux"], default=None, help="Target OS flavor")
     p_bld.add_argument("--uninstaller", choices=["gui", "script", "none"], default=None, help="Override uninstaller mode")
+    p_bld.add_argument("--online", action="store_true", help="Enable online installer mode in built bundle")
+    p_bld.add_argument("--scope", choices=["user", "machine"], default=None, help="Override install scope")
+    p_bld.add_argument("--allow-scope-selection", action="store_true", help="Allow user to pick user vs global install scope")
     p_bld.add_argument("--keep-workdir", action="store_true", help="Keep temporary PyInstaller staging directory")
     p_bld.set_defaults(func=_cmd_build)
 
@@ -169,6 +285,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_upd.add_argument("action", nargs="?", choices=["check", "install"], default="check", help="Action: check or install")
     p_upd.add_argument("--api-url", default=DEFAULT_DOWNLOADS_API, help="Override downloads API endpoint")
     p_upd.set_defaults(func=_cmd_update)
+
+    p_arch = sub.add_parser("archive", help="Create a compressed .7z or .zip payload archive from a directory")
+    p_arch.add_argument("source_dir", help="Directory containing staged application files")
+    p_arch.add_argument("output_file", help="Destination archive file path (.7z or .zip)")
+    p_arch.add_argument("--format", choices=["7z", "zip"], default="7z", help="Archive format (default: 7z)")
+    p_arch.add_argument("--level", type=int, default=5, help="Compression level 1-9 (default: 5)")
+    p_arch.set_defaults(func=_cmd_archive)
+
+    p_rm = sub.add_parser("repo-manifest", help="Generate latest.json with SHA-256 checksums for online installers")
+    p_rm.add_argument("assets_dir", help="Directory containing release archives/installers")
+    p_rm.add_argument("--version", required=True, help="Release version string")
+    p_rm.add_argument("--base-url", default="", help="Base URL prefix for asset links (optional)")
+    p_rm.add_argument("--output", default=None, help="Output JSON path (defaults to <assets_dir>/latest.json)")
+    p_rm.add_argument("--format", choices=["packwrx", "hdw_downloads"], default="packwrx", help="Manifest JSON schema")
+    p_rm.add_argument("--product", default=None, help="Product slug when format=hdw_downloads")
+    p_rm.add_argument("--release-notes-url", default=None, help="Optional release notes URL")
+    p_rm.set_defaults(func=_cmd_repo_manifest)
 
     p_doc = sub.add_parser("doctor", help="Inspect PackWrx runtime dependencies and installation state")
     p_doc.set_defaults(func=_cmd_doctor)

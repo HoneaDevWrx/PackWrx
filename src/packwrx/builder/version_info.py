@@ -15,14 +15,21 @@ def parse_windows_version_quad(version: str) -> tuple[int, int, int, int]:
     return tuple(min(65535, max(0, x)) for x in padded)  # type: ignore[return-value]
 
 
+def _py_str_literal(value: str) -> str:
+    """Safely encode arbitrary string content (newlines, quotes, backslashes) as a Python literal."""
+    clean = value.replace("\r", " ").replace("\n", " ")
+    return repr(clean)
+
+
 def write_windows_version_file(manifest: PackWrxManifest, output_path: Path, exe_name: str) -> Path:
     """Write a PyInstaller-compatible VSVersionInfo Python structure file."""
     v = parse_windows_version_quad(manifest.app.version)
-    desc = (manifest.app.tagline or f"{manifest.app.effective_display_name} Setup").replace("'", "\\'")
-    pub = manifest.app.publisher.replace("'", "\\'")
-    prod = manifest.app.effective_display_name.replace("'", "\\'")
-    cpr = manifest.app.copyright.replace("'", "\\'")
-    fname = exe_name.replace("'", "\\'")
+    desc = _py_str_literal(manifest.app.tagline or f"{manifest.app.effective_display_name} Setup")
+    pub = _py_str_literal(manifest.app.publisher)
+    prod = _py_str_literal(manifest.app.effective_display_name)
+    cpr = _py_str_literal(manifest.app.copyright)
+    fname = _py_str_literal(exe_name)
+    ver_lit = _py_str_literal(manifest.app.version)
 
     content = f"""# UTF-8
 VSVersionInfo(
@@ -40,21 +47,21 @@ VSVersionInfo(
     StringFileInfo(
       [
         StringTable(
-          u'040904B0',
+          '040904B0',
           [
-            StringStruct(u'CompanyName', u'{pub}'),
-            StringStruct(u'FileDescription', u'{desc}'),
-            StringStruct(u'FileVersion', u'{manifest.app.version}'),
-            StringStruct(u'InternalName', u'{prod}'),
-            StringStruct(u'LegalCopyright', u'{cpr}'),
-            StringStruct(u'OriginalFilename', u'{fname}'),
-            StringStruct(u'ProductName', u'{prod}'),
-            StringStruct(u'ProductVersion', u'{manifest.app.version}')
+            StringStruct('CompanyName', {pub}),
+            StringStruct('FileDescription', {desc}),
+            StringStruct('FileVersion', {ver_lit}),
+            StringStruct('InternalName', {prod}),
+            StringStruct('LegalCopyright', {cpr}),
+            StringStruct('OriginalFilename', {fname}),
+            StringStruct('ProductName', {prod}),
+            StringStruct('ProductVersion', {ver_lit})
           ]
         )
       ]
     ),
-    VarFileInfo([VarStruct(u'Translation', [1033, 1200])])
+    VarFileInfo([VarStruct('Translation', [1033, 1200])])
   ]
 )
 """

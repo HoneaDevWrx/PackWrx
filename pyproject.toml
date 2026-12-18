@@ -41,6 +41,9 @@ dependencies = [
 dev = [
   "pytest>=8.0",
 ]
+sftp = [
+  "paramiko>=3.4",
+]
 
 [project.urls]
 Homepage = "https://www.honeadevwrx.com/products/packwrx"

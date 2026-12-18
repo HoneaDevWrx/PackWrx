@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -20,11 +21,15 @@ from PySide6.QtWidgets import (
 )
 
 from packwrx.engine.args import RuntimeArgs
+from packwrx.engine.elevation import is_elevated, relaunch_elevated, requires_elevation, write_handoff_state
+from packwrx.engine.existing import detect_existing_installations
 from packwrx.engine.hooks import InstallContext
 from packwrx.engine.installer import InstallEngine, UninstallEngine
 from packwrx.engine.os_integration import default_install_dir
 from packwrx.engine.receipt import InstallReceipt
-from packwrx.schema.manifest import CustomPageConfig, PackWrxManifest
+from packwrx.engine.remote import RuntimeCredentials
+from packwrx.engine.security import redact_secrets, resolve_bundle_file
+from packwrx.schema.manifest import PackWrxManifest
 from packwrx.themes.presets import ResolvedTheme, resolve_theme
 from packwrx.themes.stylesheet import build_stylesheet
 from packwrx.ui.assets import load_window_icon
@@ -34,6 +39,7 @@ from packwrx.ui.pages import (
     FinishPage,
     InstallingPage,
     LicensePage,
+    OnlineAuthPage,
     OptionsPage,
     UninstallConfirmPage,
     WelcomePage,
@@ -59,7 +65,10 @@ class _InstallWorker(QThread):
             receipt = self._engine.run_install(self._ctx, launch_after=False)
             self.finished_ok.emit(receipt)
         except Exception as exc:
-            self.failed.emit(str(exc))
+            secrets_list = list(self._engine.manifest.online.auth.secret_values())
+            if isinstance(self._ctx.remote_credentials, RuntimeCredentials):
+                secrets_list.extend(self._ctx.remote_credentials.secret_values())
+            self.failed.emit(redact_secrets(str(exc), secrets_list))
 
 
 class _UninstallWorker(QThread):
@@ -83,30 +92,27 @@ class _UninstallWorker(QThread):
             self.failed.emit(str(exc))
 
 
-def _resolve_bundle_asset(bundle_dir: Path, rel_or_abs: str | None) -> Path | None:
-    if not rel_or_abs:
-        return None
-    p = Path(rel_or_abs)
-    for cand in (p, bundle_dir / rel_or_abs, bundle_dir / "assets" / p.name):
-        if cand.is_file():
-            return cand
-    return None
-
-
 class InstallerWizard(QWidget):
     """Frameless modern multi-step installer wizard window."""
 
-    def __init__(self, manifest: PackWrxManifest, bundle_dir: Path, runtime_args: RuntimeArgs) -> None:
+    def __init__(
+        self,
+        manifest: PackWrxManifest,
+        bundle_dir: Path,
+        runtime_args: RuntimeArgs,
+        resume_state: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__()
         self.manifest = manifest
         self.bundle_dir = bundle_dir
         self.runtime_args = runtime_args
+        self._resume_state = resume_state
         self.theme: ResolvedTheme = resolve_theme(manifest.theme)
         self.engine = InstallEngine(manifest, bundle_dir)
-        self.icon_path = _resolve_bundle_asset(bundle_dir, manifest.branding.icon)
-        self.logo_path = _resolve_bundle_asset(bundle_dir, manifest.branding.logo) or self.icon_path
-        self.sidebar_banner_path = _resolve_bundle_asset(bundle_dir, manifest.branding.sidebar_banner)
-        self.hero_banner_path = _resolve_bundle_asset(bundle_dir, manifest.branding.hero_banner)
+        self.icon_path = resolve_bundle_file(bundle_dir, manifest.branding.icon)
+        self.logo_path = resolve_bundle_file(bundle_dir, manifest.branding.logo) or self.icon_path
+        self.sidebar_banner_path = resolve_bundle_file(bundle_dir, manifest.branding.sidebar_banner)
+        self.hero_banner_path = resolve_bundle_file(bundle_dir, manifest.branding.hero_banner)
 
         self._worker: _InstallWorker | None = None
         self._receipt: InstallReceipt | None = None
@@ -116,12 +122,15 @@ class InstallerWizard(QWidget):
         self.setWindowIcon(load_window_icon(self.icon_path))
         self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.resize(860, 580)
-        self.setMinimumSize(780, 520)
+        self.resize(860, 620)
+        self.setMinimumSize(780, 540)
 
         self._build_ui()
         self.setStyleSheet(build_stylesheet(self.theme))
         self._update_nav_buttons()
+
+        if self._resume_state is not None:
+            QTimer.singleShot(50, self._resume_elevated_install)
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -147,28 +156,42 @@ class InstallerWizard(QWidget):
         self._pages: list[tuple[str, QWidget]] = []
         self._custom_pages: list[CustomJsonPage] = []
 
+        platform_name = "windows" if os.name == "nt" else "linux"
+        initial_scope = self.runtime_args.scope or self.manifest.install.scope
+        initial_dir = (
+            Path(self.runtime_args.install_dir)
+            if self.runtime_args.install_dir
+            else default_install_dir(self.manifest, platform_name, scope=initial_scope)
+        )
+        initial_existing = (
+            detect_existing_installations(self.manifest, target_dir=initial_dir, platform_name=platform_name)
+            if self.manifest.install.detect_existing_install
+            else []
+        )
+
         # Build step pages
-        self.welcome_page = WelcomePage(self.manifest, self.theme, self.logo_path, self.hero_banner_path)
+        self.welcome_page = WelcomePage(
+            self.manifest,
+            self.theme,
+            self.logo_path,
+            self.hero_banner_path,
+            existing_installations=initial_existing,
+        )
         self._pages.append(("Welcome", self.welcome_page))
 
         self.license_page: LicensePage | None = None
-        license_file = _resolve_bundle_asset(self.bundle_dir, self.manifest.app.license_file)
+        license_file = resolve_bundle_file(self.bundle_dir, self.manifest.app.license_file)
         if license_file:
             self.license_page = LicensePage(self.manifest, license_file.read_text(encoding="utf-8", errors="replace"))
             self.license_page.accept_checkbox.toggled.connect(self._update_nav_buttons)
             self._pages.append(("License", self.license_page))
 
-        platform_name = "windows" if os.name == "nt" else "linux"
-        initial_dir = (
-            Path(self.runtime_args.install_dir)
-            if self.runtime_args.install_dir
-            else default_install_dir(self.manifest, platform_name)
-        )
         preview_ctx = InstallContext(
             manifest=self.manifest,
             bundle_dir=self.bundle_dir,
             install_dir=initial_dir,
             platform=platform_name,
+            scope=initial_scope,
         )
 
         self.deps_page: DependenciesPage | None = None
@@ -181,13 +204,33 @@ class InstallerWizard(QWidget):
             )
             self._pages.append(("Dependencies", self.deps_page))
 
-        self._add_custom_pages_at("before_options", preview_ctx)
+        self.online_auth_page: OnlineAuthPage | None = None
+        if self.manifest.online.enabled and (
+            self.manifest.online.auth.require_user_prompt
+            or self.manifest.online.allow_user_connection_override
+        ):
+            self.online_auth_page = OnlineAuthPage(self.manifest, self.theme)
+            self.online_auth_page.auth_ready_changed.connect(self._update_nav_buttons)
+            self._pages.append(("Authentication", self.online_auth_page))
 
-        self.options_page = OptionsPage(self.manifest, self.theme, initial_dir)
+        self._add_custom_pages_at("before_options")
+
+        self.options_page = OptionsPage(
+            self.manifest,
+            self.theme,
+            initial_dir,
+            initial_scope=initial_scope,
+            default_desktop=self.runtime_args.desktop_shortcut,
+            default_path=self.runtime_args.add_to_path,
+            default_auto_update=self.runtime_args.enable_auto_update,
+            default_replace=self.runtime_args.replace_existing,
+        )
+        self.options_page.requirements_changed.connect(self._update_nav_buttons)
+        self.options_page.scope_changed.connect(lambda _: self._update_nav_buttons())
         self._pages.append(("Options", self.options_page))
 
-        self._add_custom_pages_at("after_options", preview_ctx)
-        self._add_custom_pages_at("before_install", preview_ctx)
+        self._add_custom_pages_at("after_options")
+        self._add_custom_pages_at("before_install")
 
         # Hook-generated python custom QWidget pages
         for idx, widget in enumerate(self.engine.hooks.build_custom_pages(preview_ctx) or []):
@@ -197,7 +240,7 @@ class InstallerWizard(QWidget):
 
         self.installing_page = InstallingPage(
             f"Installing {self.manifest.app.name}",
-            "Extracting application files and applying system integration...",
+            "Downloading / extracting application files and applying system integration...",
         )
         self._pages.append(("Installing", self.installing_page))
 
@@ -220,7 +263,7 @@ class InstallerWizard(QWidget):
         stage = QFrame()
         stage.setObjectName("ContentStage")
         stage_lay = QVBoxLayout(stage)
-        stage_lay.setContentsMargins(26, 22, 26, 18)
+        stage_lay.setContentsMargins(26, 20, 26, 16)
 
         self.stack = QStackedWidget()
         for _, pg in self._pages:
@@ -260,7 +303,7 @@ class InstallerWizard(QWidget):
         frame_lay.addLayout(body, 1)
         outer.addWidget(self._frame)
 
-    def _add_custom_pages_at(self, position: str, ctx: InstallContext) -> None:
+    def _add_custom_pages_at(self, position: str) -> None:
         for cp in self.manifest.custom_pages:
             if cp.position != position:
                 continue
@@ -301,10 +344,12 @@ class InstallerWizard(QWidget):
             return
 
         nxt = self.stack.widget(idx + 1)
-        self.stack.setCurrentIndex(idx + 1)
-        self._update_nav_buttons()
         if nxt is self.installing_page:
-            self._start_install()
+            if not self._prepare_and_start_install():
+                return
+        else:
+            self.stack.setCurrentIndex(idx + 1)
+            self._update_nav_buttons()
 
     def _update_nav_buttons(self) -> None:
         idx = self.stack.currentIndex()
@@ -334,34 +379,153 @@ class InstallerWizard(QWidget):
         self.next_btn.setVisible(True)
 
         next_widget = self.stack.widget(idx + 1) if idx + 1 < self.stack.count() else None
-        self.next_btn.setText("Install" if next_widget is self.installing_page else "Next →")
+        if next_widget is self.installing_page:
+            self.next_btn.setText(
+                "Remove Old & Install" if self.options_page.has_existing_install() else "Install"
+            )
+        else:
+            self.next_btn.setText("Next →")
 
         can_next = True
         if cur is self.license_page and self.license_page is not None:
             can_next = self.license_page.accept_checkbox.isChecked()
         elif cur is self.deps_page and self.deps_page is not None:
             can_next = self.deps_page.can_proceed()
+        elif cur is self.online_auth_page and self.online_auth_page is not None:
+            can_next = self.online_auth_page.can_proceed()
+        elif cur is self.options_page:
+            can_next = self.options_page.can_proceed()
         self.next_btn.setEnabled(can_next)
 
-    def _start_install(self) -> None:
+    def _prepare_and_start_install(self) -> bool:
         custom_values: dict[str, Any] = {}
         for cp in self._custom_pages:
             custom_values.update(cp.collect_values())
 
-        install_dir = Path(self.options_page.dir_input.text().strip() or str(default_install_dir(self.manifest)))
+        chosen_scope = self.options_page.selected_scope()
+        install_dir = Path(
+            self.options_page.dir_input.text().strip()
+            or str(default_install_dir(self.manifest, scope=chosen_scope))
+        )
+        existing_list = self.options_page.existing_installations()
+        existing_scope = (
+            "machine"
+            if any(ex.scope == "machine" for ex in existing_list)
+            else (existing_list[0].scope if existing_list else None)
+        )
+
+        remote_creds: RuntimeCredentials | None = None
+        persist_creds = self.manifest.online.auth.persist_prompted_credentials
+        if self.online_auth_page is not None:
+            self.engine.manifest.online = self.online_auth_page.effective_online_config()
+            remote_creds = self.online_auth_page.collect_credentials()
+            persist_creds = self.online_auth_page.persist_credentials()
+
+        selected_comps = self.options_page.selected_components()
+        add_to_path = bool(self.options_page.path_cb and self.options_page.path_cb.isChecked())
+        desktop_sc = bool(self.options_page.desktop_cb and self.options_page.desktop_cb.isChecked())
+        auto_upd = self.options_page.auto_update_enabled()
+        replace_ok = self.options_page.replace_confirmed()
+
+        if requires_elevation(self.manifest, chosen_scope, install_dir, existing_scope) and not is_elevated():
+            online_cfg = self.engine.manifest.online
+            state_payload = {
+                "install_dir": str(install_dir),
+                "scope": chosen_scope,
+                "selected_components": sorted(selected_comps),
+                "custom_values": custom_values,
+                "add_to_path": add_to_path,
+                "create_desktop_shortcut": desktop_sc,
+                "enable_auto_update": auto_upd,
+                "replace_existing_confirmed": replace_ok,
+                "persist_remote_credentials": persist_creds,
+                "remote_credentials": remote_creds.to_dict() if remote_creds else None,
+                "online_override": {
+                    "url": online_cfg.url,
+                    "host": online_cfg.host,
+                    "azure_endpoint": online_cfg.azure_endpoint,
+                    "aws_endpoint_url": online_cfg.aws_endpoint_url,
+                    "aws_bucket": online_cfg.aws_bucket,
+                },
+            }
+            handoff_file = write_handoff_state(state_payload, self.manifest.app.id)
+            try:
+                rc = relaunch_elevated(["--resume-state", str(handoff_file)], gui_mode=True)
+            except Exception as exc:
+                handoff_file.unlink(missing_ok=True)
+                QMessageBox.critical(self, "Administrator Privileges Required", str(exc))
+                return False
+
+            if rc == 1223:
+                handoff_file.unlink(missing_ok=True)
+                return False
+            if rc == 0:
+                self.close()
+                return False
+            handoff_file.unlink(missing_ok=True)
+            QMessageBox.critical(self, "Elevated Setup Failed", f"Elevated installer exited with code {rc}.")
+            return False
+
+        inst_idx = self.stack.indexOf(self.installing_page)
+        self.stack.setCurrentIndex(inst_idx)
+        self._update_nav_buttons()
+
         ctx = InstallContext(
-            manifest=self.manifest,
+            manifest=self.engine.manifest,
             bundle_dir=self.bundle_dir,
             install_dir=install_dir,
-            selected_components=self.options_page.selected_components(),
+            selected_components=selected_comps,
             custom_values=custom_values,
             is_silent=False,
             is_autoupdate=self.runtime_args.autoupdate,
-            add_to_path=bool(self.options_page.path_cb and self.options_page.path_cb.isChecked()),
-            create_desktop_shortcut=bool(self.options_page.desktop_cb and self.options_page.desktop_cb.isChecked()),
+            add_to_path=add_to_path,
+            create_desktop_shortcut=desktop_sc,
             platform="windows" if os.name == "nt" else "linux",
+            scope=chosen_scope,
+            enable_auto_update=auto_upd,
+            replace_existing_confirmed=replace_ok,
+            existing_installations=existing_list,
+            remote_credentials=remote_creds,
+            persist_remote_credentials=persist_creds,
         )
+        self._launch_install_worker(ctx)
+        return True
 
+    def _resume_elevated_install(self) -> None:
+        st = self._resume_state or {}
+        self._resume_state = None
+        inst_idx = self.stack.indexOf(self.installing_page)
+        self.stack.setCurrentIndex(inst_idx)
+        self._update_nav_buttons()
+
+        override = st.get("online_override")
+        if isinstance(override, dict):
+            for fld in ("url", "host", "azure_endpoint", "aws_endpoint_url", "aws_bucket"):
+                if fld in override:
+                    setattr(self.engine.manifest.online, fld, override[fld])
+
+        raw_creds = st.get("remote_credentials")
+        creds = RuntimeCredentials.from_dict(raw_creds) if isinstance(raw_creds, dict) else None
+        ctx = InstallContext(
+            manifest=self.engine.manifest,
+            bundle_dir=self.bundle_dir,
+            install_dir=Path(str(st.get("install_dir") or default_install_dir(self.manifest, scope=st.get("scope")))),
+            selected_components=set(st.get("selected_components") or []),
+            custom_values=dict(st.get("custom_values") or {}),
+            is_silent=False,
+            is_autoupdate=self.runtime_args.autoupdate,
+            add_to_path=bool(st.get("add_to_path", False)),
+            create_desktop_shortcut=bool(st.get("create_desktop_shortcut", False)),
+            platform="windows" if os.name == "nt" else "linux",
+            scope=str(st.get("scope") or self.manifest.install.scope),
+            enable_auto_update=bool(st.get("enable_auto_update", False)),
+            replace_existing_confirmed=bool(st.get("replace_existing_confirmed", True)),
+            remote_credentials=creds,
+            persist_remote_credentials=bool(st.get("persist_remote_credentials", True)),
+        )
+        self._launch_install_worker(ctx)
+
+    def _launch_install_worker(self, ctx: InstallContext) -> None:
         self._worker = _InstallWorker(self.engine, ctx)
         self._worker.progress.connect(self.installing_page.set_progress)
         self._worker.log.connect(self.installing_page.append_log)
@@ -372,7 +536,8 @@ class InstallerWizard(QWidget):
     def _on_install_success(self, receipt: InstallReceipt) -> None:
         self._receipt = receipt
         self._install_failed = False
-        self.finish_page.result_note.setText(f"Installed to: {receipt.installDir}")
+        self.finish_page.set_installed_version(receipt.version)
+        self.finish_page.result_note.setText(f"Installed to: {receipt.installDir} ({receipt.scope} scope)")
         finish_idx = self.stack.indexOf(self.finish_page)
         self.stack.setCurrentIndex(finish_idx)
         self._update_nav_buttons()
@@ -383,6 +548,21 @@ class InstallerWizard(QWidget):
         self.installing_page.status_label.setText(f"Installation failed: {error_text}")
         self.cancel_btn.setEnabled(True)
         QMessageBox.critical(self, "Installation Failed", error_text)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            event.ignore()
+            return
+        if (
+            self.online_auth_page is not None
+            and self.online_auth_page._test_worker is not None
+            and self.online_auth_page._test_worker.isRunning()
+        ):
+            self.online_auth_page._test_worker.quit()
+            if not self.online_auth_page._test_worker.wait(500):
+                event.ignore()
+                return
+        super().closeEvent(event)
 
 
 class UninstallerWizard(QWidget):
@@ -395,8 +575,8 @@ class UninstallerWizard(QWidget):
         self.install_dir = install_dir
         self.theme: ResolvedTheme = resolve_theme(manifest.theme)
         self.engine = UninstallEngine(manifest, bundle_dir, install_dir)
-        self.icon_path = _resolve_bundle_asset(bundle_dir, manifest.branding.icon)
-        self.logo_path = _resolve_bundle_asset(bundle_dir, manifest.branding.logo) or self.icon_path
+        self.icon_path = resolve_bundle_file(bundle_dir, manifest.branding.icon)
+        self.logo_path = resolve_bundle_file(bundle_dir, manifest.branding.logo) or self.icon_path
         self._worker: _UninstallWorker | None = None
 
         self.setWindowTitle(f"Uninstall {manifest.app.effective_display_name}")
@@ -522,11 +702,31 @@ class UninstallerWizard(QWidget):
         self.cancel_btn.setEnabled(True)
         QMessageBox.critical(self, "Uninstall Failed", err)
 
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            event.ignore()
+            return
+        if (
+            self.online_auth_page is not None
+            and self.online_auth_page._test_worker is not None
+            and self.online_auth_page._test_worker.isRunning()
+        ):
+            self.online_auth_page._test_worker.quit()
+            if not self.online_auth_page._test_worker.wait(500):
+                event.ignore()
+                return
+        super().closeEvent(event)
 
-def run_gui_installer(manifest: PackWrxManifest, bundle_dir: Path, runtime_args: RuntimeArgs) -> int:
+
+def run_gui_installer(
+    manifest: PackWrxManifest,
+    bundle_dir: Path,
+    runtime_args: RuntimeArgs,
+    resume_state: dict[str, Any] | None = None,
+) -> int:
     """Launch the modern PySide6 installer wizard (or capture offscreen page screenshots)."""
     app = QApplication.instance() or QApplication(sys.argv[:1])
-    wizard = InstallerWizard(manifest, bundle_dir, runtime_args)
+    wizard = InstallerWizard(manifest, bundle_dir, runtime_args, resume_state=resume_state)
     wizard.show()
 
     if runtime_args.capture_screenshots:

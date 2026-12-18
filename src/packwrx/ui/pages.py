@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+import os
 import shutil
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import Qt, QThread, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QFileDialog,
@@ -19,13 +22,21 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QRadioButton,
     QScrollArea,
     QVBoxLayout,
     QWidget,
 )
 
 from packwrx.engine.dependencies import DependencyStatus
-from packwrx.schema.manifest import CustomPageConfig, PackWrxManifest
+from packwrx.engine.existing import (
+    ExistingInstallation,
+    detect_existing_installations,
+    format_existing_install_notice,
+)
+from packwrx.engine.os_integration import default_install_dir
+from packwrx.engine.remote import RuntimeCredentials, test_remote_connection
+from packwrx.schema.manifest import CustomPageConfig, OnlineConfig, PackWrxManifest
 from packwrx.themes.presets import ResolvedTheme
 from packwrx.ui.assets import load_pixmap
 
@@ -53,6 +64,7 @@ class WelcomePage(QWidget):
         theme: ResolvedTheme,
         logo_path: Path | None,
         hero_banner_path: Path | None,
+        existing_installations: list[ExistingInstallation] | None = None,
     ) -> None:
         super().__init__()
         layout = QVBoxLayout(self)
@@ -98,6 +110,28 @@ class WelcomePage(QWidget):
         hero_layout.addLayout(text_col, 1)
         layout.addWidget(hero)
 
+        if existing_installations:
+            ex = existing_installations[0]
+            ex_card = QFrame()
+            ex_card.setObjectName("GlassCard")
+            ex_card.setStyleSheet(
+                f"#GlassCard {{ border: 1px solid {theme.warning}; }}"
+            )
+            ex_lay = QVBoxLayout(ex_card)
+            ex_lay.setContentsMargins(12, 10, 12, 10)
+            ex_lay.setSpacing(4)
+            ex_hdr = QLabel("PREVIOUS INSTALLATION DETECTED")
+            ex_hdr.setStyleSheet(f"color: {theme.warning}; font-size: 11px; font-weight: 700; letter-spacing: 0.6px;")
+            ex_lay.addWidget(ex_hdr)
+            ex_txt = QLabel(
+                f"Found v{ex.installed_version} at {ex.install_dir}. "
+                "Old packages will need to be removed and replaced with the new version."
+            )
+            ex_txt.setStyleSheet(f"color: {theme.text_secondary}; font-size: 12px;")
+            ex_txt.setWordWrap(True)
+            ex_lay.addWidget(ex_txt)
+            layout.addWidget(ex_card)
+
         if manifest.app.highlights:
             hl_hdr = QLabel("WHAT'S INCLUDED")
             hl_hdr.setObjectName("SectionHeading")
@@ -120,9 +154,15 @@ class WelcomePage(QWidget):
 
         layout.addStretch(1)
 
-        meta_lbl = QLabel(
-            f"{manifest.app.copyright}  •  Scope: {'Per-User (No Admin Required)' if manifest.install.scope == 'user' else 'System'}"
-        )
+        if manifest.install.allow_scope_selection:
+            scope_desc = "Per-User or System-Wide (Selectable)"
+        elif manifest.install.scope == "machine" or manifest.install.require_elevation:
+            scope_desc = "System-Wide (Admin/Root Required)"
+        else:
+            scope_desc = "Per-User (No Admin Required)"
+
+        mode_desc = f"Online ({manifest.online.provider})" if manifest.online.enabled else "Offline Bundle"
+        meta_lbl = QLabel(f"{manifest.app.copyright}  •  Scope: {scope_desc}  •  {mode_desc}")
         meta_lbl.setObjectName("MutedLabel")
         meta_lbl.setWordWrap(True)
         layout.addWidget(meta_lbl)
@@ -266,32 +306,317 @@ class DependenciesPage(QWidget):
         return not any((not st.satisfied and st.rule.required and not st.skipped_for_platform) for st in self._statuses)
 
 
-class OptionsPage(QWidget):
-    """Install destination, optional components, shortcuts, and PATH configuration."""
+class _TestConnectionWorker(QThread):
+    finished_result = Signal(bool, str)
 
-    def __init__(self, manifest: PackWrxManifest, theme: ResolvedTheme, initial_dir: Path) -> None:
+    def __init__(self, online_cfg: OnlineConfig, creds: RuntimeCredentials) -> None:
+        super().__init__()
+        self._cfg = online_cfg
+        self._creds = creds
+
+    def run(self) -> None:
+        ok, msg, _ = test_remote_connection(self._cfg, self._creds)
+        self.finished_result.emit(ok, msg)
+
+
+class OnlineAuthPage(QWidget):
+    """Online package source authentication & connection check page."""
+
+    auth_ready_changed = Signal()
+
+    def __init__(self, manifest: PackWrxManifest, theme: ResolvedTheme) -> None:
         super().__init__()
         self._manifest = manifest
         self._theme = theme
-        self._component_boxes: dict[str, QCheckBox] = {}
+        self._test_worker: _TestConnectionWorker | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
 
+        subtitle = manifest.online.auth.prompt_message or (
+            f"Enter your credentials to connect to the {manifest.online.provider.upper()} package repository."
+        )
+        layout.addLayout(_header_block("Online Repository Authentication", subtitle))
+
+        src_card = QFrame()
+        src_card.setObjectName("GlassCard")
+        s_lay = QVBoxLayout(src_card)
+        s_lay.setContentsMargins(14, 12, 14, 12)
+        s_lay.setSpacing(6)
+
+        src_hdr = QLabel(f"PROVIDER: {manifest.online.provider.upper()}")
+        src_hdr.setObjectName("SectionHeading")
+        s_lay.addWidget(src_hdr)
+
+        endpoint_default = (
+            manifest.online.url
+            or manifest.online.host
+            or manifest.online.azure_endpoint
+            or (f"https://{manifest.online.azure_account}.blob.core.windows.net/{manifest.online.azure_container}" if manifest.online.azure_account else "")
+            or manifest.online.aws_bucket
+            or ""
+        )
+        self.endpoint_input = QLineEdit(endpoint_default)
+        self.endpoint_input.setReadOnly(not manifest.online.allow_user_connection_override)
+        self.endpoint_input.textChanged.connect(self.auth_ready_changed.emit)
+        s_lay.addWidget(self.endpoint_input)
+        layout.addWidget(src_card)
+
+        auth_card = QFrame()
+        auth_card.setObjectName("GlassCard")
+        a_lay = QVBoxLayout(auth_card)
+        a_lay.setContentsMargins(14, 12, 14, 12)
+        a_lay.setSpacing(8)
+
+        mode = manifest.online.auth.mode
+        a_hdr = QLabel(f"CREDENTIALS ({mode.upper().replace('_', ' ')})")
+        a_hdr.setObjectName("SectionHeading")
+        a_lay.addWidget(a_hdr)
+
+        self.username_input: QLineEdit | None = None
+        self.password_input: QLineEdit | None = None
+        self.access_key_input: QLineEdit | None = None
+        self.secret_key_input: QLineEdit | None = None
+        self.token_input: QLineEdit | None = None
+        self.key_path_input: QLineEdit | None = None
+
+        if mode in ("credentials", "ssh_key", "none"):
+            u_lbl = QLabel("Username")
+            u_lbl.setStyleSheet(f"color: {theme.text_secondary}; font-weight: 600;")
+            a_lay.addWidget(u_lbl)
+            self.username_input = QLineEdit(manifest.online.auth.username or "")
+            self.username_input.setPlaceholderText("Enter username")
+            self.username_input.textChanged.connect(self.auth_ready_changed.emit)
+            a_lay.addWidget(self.username_input)
+
+        if mode in ("credentials", "none"):
+            p_lbl = QLabel("Password")
+            p_lbl.setStyleSheet(f"color: {theme.text_secondary}; font-weight: 600;")
+            a_lay.addWidget(p_lbl)
+            self.password_input = QLineEdit()
+            self.password_input.setEchoMode(QLineEdit.EchoMode.Password)
+            self.password_input.setPlaceholderText("Enter password")
+            self.password_input.textChanged.connect(self.auth_ready_changed.emit)
+            a_lay.addWidget(self.password_input)
+        elif mode == "access_key":
+            if manifest.online.provider == "aws_s3" or manifest.online.auth.access_key_id:
+                ak_lbl = QLabel("Access Key ID")
+                ak_lbl.setStyleSheet(f"color: {theme.text_secondary}; font-weight: 600;")
+                a_lay.addWidget(ak_lbl)
+                self.access_key_input = QLineEdit(manifest.online.auth.access_key_id or "")
+                self.access_key_input.textChanged.connect(self.auth_ready_changed.emit)
+                a_lay.addWidget(self.access_key_input)
+            sk_lbl = QLabel("Secret Access Key / API Key")
+            sk_lbl.setStyleSheet(f"color: {theme.text_secondary}; font-weight: 600;")
+            a_lay.addWidget(sk_lbl)
+            self.secret_key_input = QLineEdit()
+            self.secret_key_input.setEchoMode(QLineEdit.EchoMode.Password)
+            self.secret_key_input.textChanged.connect(self.auth_ready_changed.emit)
+            a_lay.addWidget(self.secret_key_input)
+        elif mode in ("sas_token", "bearer_token"):
+            t_lbl = QLabel("SAS Token" if mode == "sas_token" else "Bearer Token")
+            t_lbl.setStyleSheet(f"color: {theme.text_secondary}; font-weight: 600;")
+            a_lay.addWidget(t_lbl)
+            self.token_input = QLineEdit()
+            self.token_input.setEchoMode(QLineEdit.EchoMode.Password)
+            self.token_input.textChanged.connect(self.auth_ready_changed.emit)
+            a_lay.addWidget(self.token_input)
+        elif mode == "ssh_key":
+            k_lbl = QLabel("SSH Private Key Path")
+            k_lbl.setStyleSheet(f"color: {theme.text_secondary}; font-weight: 600;")
+            a_lay.addWidget(k_lbl)
+            self.key_path_input = QLineEdit(manifest.online.auth.private_key_path or "")
+            self.key_path_input.textChanged.connect(self.auth_ready_changed.emit)
+            a_lay.addWidget(self.key_path_input)
+            pp_lbl = QLabel("Key Passphrase (optional)")
+            pp_lbl.setStyleSheet(f"color: {theme.text_secondary}; font-weight: 600;")
+            a_lay.addWidget(pp_lbl)
+            self.password_input = QLineEdit()
+            self.password_input.setEchoMode(QLineEdit.EchoMode.Password)
+            a_lay.addWidget(self.password_input)
+
+        self.remember_cb: QCheckBox | None = None
+        if manifest.online.auto_update.enabled:
+            self.remember_cb = QCheckBox("Store encrypted credentials locally for periodic update checks")
+            self.remember_cb.setChecked(manifest.online.auth.persist_prompted_credentials)
+            a_lay.addWidget(self.remember_cb)
+
+        test_row = QHBoxLayout()
+        self.test_btn = QPushButton("Test Connection")
+        self.test_btn.setObjectName("SecondaryButton")
+        self.test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.test_btn.clicked.connect(self._run_test)
+        test_row.addWidget(self.test_btn)
+
+        self.test_status = QLabel("")
+        self.test_status.setObjectName("MutedLabel")
+        self.test_status.setWordWrap(True)
+        test_row.addWidget(self.test_status, 1)
+        a_lay.addLayout(test_row)
+
+        layout.addWidget(auth_card)
+        layout.addStretch(1)
+
+    def effective_online_config(self) -> OnlineConfig:
+        cfg = self._manifest.online.model_copy(deep=True)
+        if cfg.allow_user_connection_override:
+            val = self.endpoint_input.text().strip()
+            if val:
+                if cfg.provider in ("https", "http", "url"):
+                    cfg.url = val
+                elif cfg.provider in ("ftp", "ftps", "sftp"):
+                    cfg.host = val
+                elif cfg.provider == "azure_blob":
+                    cfg.azure_endpoint = val
+                elif cfg.provider == "aws_s3":
+                    if "://" in val:
+                        cfg.aws_endpoint_url = val
+                    else:
+                        cfg.aws_bucket = val
+        return cfg
+
+    def collect_credentials(self) -> RuntimeCredentials:
+        mode = self._manifest.online.auth.mode
+        return RuntimeCredentials(
+            username=(self.username_input.text().strip() or None) if self.username_input else None,
+            password=(
+                (self.password_input.text() or None)
+                if self.password_input and mode != "ssh_key"
+                else None
+            ),
+            access_key_id=(self.access_key_input.text().strip() or None) if self.access_key_input else None,
+            secret_access_key=(self.secret_key_input.text().strip() or None) if self.secret_key_input else None,
+            sas_token=(self.token_input.text().strip() or None) if self.token_input and mode == "sas_token" else None,
+            bearer_token=(self.token_input.text().strip() or None) if self.token_input and mode == "bearer_token" else None,
+            private_key_path=(self.key_path_input.text().strip() or None) if self.key_path_input else None,
+            private_key_passphrase=(
+                (self.password_input.text() or None)
+                if self.password_input and mode == "ssh_key"
+                else None
+            ),
+        )
+
+    def persist_credentials(self) -> bool:
+        return bool(self.remember_cb.isChecked()) if self.remember_cb is not None else self._manifest.online.auth.persist_prompted_credentials
+
+    def can_proceed(self) -> bool:
+        if self._manifest.online.allow_user_connection_override and not self.endpoint_input.text().strip():
+            return False
+        if not self._manifest.online.auth.require_user_prompt:
+            return True
+        mode = self._manifest.online.auth.mode
+        if mode == "none":
+            return True
+        if mode == "credentials":
+            return bool(self.username_input and self.username_input.text().strip())
+        if mode == "access_key":
+            if self._manifest.online.provider == "aws_s3":
+                ak_ok = bool(self.access_key_input and self.access_key_input.text().strip())
+                return ak_ok and bool(self.secret_key_input and self.secret_key_input.text().strip())
+            return bool(self.secret_key_input and self.secret_key_input.text().strip())
+        if mode in ("sas_token", "bearer_token"):
+            return bool(self.token_input and self.token_input.text().strip())
+        if mode == "ssh_key":
+            return bool(
+                self.username_input
+                and self.username_input.text().strip()
+                and self.key_path_input
+                and self.key_path_input.text().strip()
+            )
+        return True
+
+    def _run_test(self) -> None:
+        if self._test_worker and self._test_worker.isRunning():
+            return
+        self.test_btn.setEnabled(False)
+        self.test_status.setStyleSheet(f"color: {self._theme.text_muted}; font-size: 12px;")
+        self.test_status.setText("Connecting...")
+        self._test_worker = _TestConnectionWorker(self.effective_online_config(), self.collect_credentials())
+        self._test_worker.finished_result.connect(self._on_test_done)
+        self._test_worker.start()
+
+    def _on_test_done(self, ok: bool, msg: str) -> None:
+        self.test_btn.setEnabled(True)
+        clr = self._theme.success if ok else self._theme.danger
+        self.test_status.setStyleSheet(f"color: {clr}; font-size: 12px;")
+        self.test_status.setText(msg)
+
+
+class OptionsPage(QWidget):
+    """Install scope, destination, optional components, shortcuts, PATH, auto-update, and replacement options."""
+
+    scope_changed = Signal(str)
+    requirements_changed = Signal()
+
+    def __init__(
+        self,
+        manifest: PackWrxManifest,
+        theme: ResolvedTheme,
+        initial_dir: Path,
+        initial_scope: str | None = None,
+        existing_fn: Callable[[Path], list[ExistingInstallation]] | None = None,
+        default_desktop: bool | None = None,
+        default_path: bool | None = None,
+        default_auto_update: bool | None = None,
+        default_replace: bool | None = None,
+    ) -> None:
+        super().__init__()
+        self._manifest = manifest
+        self._theme = theme
+        self._scope = initial_scope or manifest.install.scope
+        self._existing_fn = existing_fn
+        self._default_replace = default_replace
+        self._existing_installations: list[ExistingInstallation] = []
+        self._component_boxes: dict[str, QCheckBox] = {}
+        self._updating_dir_programmatically = False
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+
         layout.addLayout(
             _header_block(
                 "Installation Options",
-                f"Choose where {manifest.app.effective_display_name} will be installed and configure integrations.",
+                f"Choose scope, location, and system integration for {manifest.app.effective_display_name}.",
             )
         )
+
+        # Scope selection card (when allow_scope_selection=True)
+        self.user_scope_rb: QRadioButton | None = None
+        self.machine_scope_rb: QRadioButton | None = None
+        if manifest.install.allow_scope_selection:
+            scope_card = QFrame()
+            scope_card.setObjectName("GlassCard")
+            sc_lay = QVBoxLayout(scope_card)
+            sc_lay.setContentsMargins(14, 10, 14, 10)
+            sc_lay.setSpacing(6)
+            sc_hdr = QLabel("INSTALLATION SCOPE")
+            sc_hdr.setObjectName("SectionHeading")
+            sc_lay.addWidget(sc_hdr)
+
+            self._scope_group = QButtonGroup(self)
+            self.user_scope_rb = QRadioButton("Install just for me (Current User — No Administrator Required)")
+            elev_hint = "Requires UAC Administrator" if os.name == "nt" else "Requires Root / pkexec"
+            self.machine_scope_rb = QRadioButton(f"Install for all users (Global System — {elev_hint})")
+            self._scope_group.addButton(self.user_scope_rb)
+            self._scope_group.addButton(self.machine_scope_rb)
+            if self._scope == "machine":
+                self.machine_scope_rb.setChecked(True)
+            else:
+                self.user_scope_rb.setChecked(True)
+            self.user_scope_rb.toggled.connect(self._on_scope_toggled)
+            self.machine_scope_rb.toggled.connect(self._on_scope_toggled)
+            sc_lay.addWidget(self.user_scope_rb)
+            sc_lay.addWidget(self.machine_scope_rb)
+            layout.addWidget(scope_card)
 
         # Install location card
         loc_card = QFrame()
         loc_card.setObjectName("GlassCard")
         loc_lay = QVBoxLayout(loc_card)
-        loc_lay.setContentsMargins(14, 12, 14, 12)
-        loc_lay.setSpacing(8)
+        loc_lay.setContentsMargins(14, 10, 14, 10)
+        loc_lay.setSpacing(6)
 
         loc_hdr = QLabel("DESTINATION FOLDER")
         loc_hdr.setObjectName("SectionHeading")
@@ -301,7 +626,7 @@ class OptionsPage(QWidget):
         dir_row.setSpacing(8)
         self.dir_input = QLineEdit(str(initial_dir))
         self.dir_input.setReadOnly(not manifest.install.allow_custom_dir)
-        self.dir_input.textChanged.connect(self._update_space_label)
+        self.dir_input.textChanged.connect(self._on_dir_changed)
         dir_row.addWidget(self.dir_input, 1)
 
         browse_btn = QPushButton("Browse...")
@@ -318,13 +643,38 @@ class OptionsPage(QWidget):
         self._update_space_label()
         layout.addWidget(loc_card)
 
+        # Existing installation replacement confirmation card
+        self.existing_card = QFrame()
+        self.existing_card.setObjectName("GlassCard")
+        self.existing_card.setStyleSheet(f"#GlassCard {{ border: 1px solid {theme.warning}; }}")
+        ex_lay = QVBoxLayout(self.existing_card)
+        ex_lay.setContentsMargins(14, 10, 14, 10)
+        ex_lay.setSpacing(6)
+
+        ex_hdr = QLabel("EXISTING INSTALLATION DETECTED")
+        ex_hdr.setStyleSheet(f"color: {theme.warning}; font-size: 11.5px; font-weight: 700; letter-spacing: 0.6px;")
+        ex_lay.addWidget(ex_hdr)
+
+        self.existing_detail_lbl = QLabel("")
+        self.existing_detail_lbl.setStyleSheet(f"color: {theme.text_secondary}; font-size: 12px;")
+        self.existing_detail_lbl.setWordWrap(True)
+        ex_lay.addWidget(self.existing_detail_lbl)
+
+        self.replace_confirm_cb = QCheckBox(
+            "I understand: remove old packages and replace with the new version"
+        )
+        self.replace_confirm_cb.toggled.connect(lambda _: self.requirements_changed.emit())
+        ex_lay.addWidget(self.replace_confirm_cb)
+        self.existing_card.setVisible(False)
+        layout.addWidget(self.existing_card)
+
         # Optional components
         if manifest.packages:
             comp_card = QFrame()
             comp_card.setObjectName("GlassCard")
             comp_lay = QVBoxLayout(comp_card)
-            comp_lay.setContentsMargins(14, 12, 14, 12)
-            comp_lay.setSpacing(8)
+            comp_lay.setContentsMargins(14, 10, 14, 10)
+            comp_lay.setSpacing(6)
             comp_hdr = QLabel("COMPONENTS")
             comp_hdr.setObjectName("SectionHeading")
             comp_lay.addWidget(comp_hdr)
@@ -342,12 +692,12 @@ class OptionsPage(QWidget):
                 self._component_boxes[pkg.id] = cb
             layout.addWidget(comp_card)
 
-        # Shortcuts & PATH tasks
+        # Shortcuts, PATH & Auto-Update tasks
         task_card = QFrame()
         task_card.setObjectName("GlassCard")
         task_lay = QVBoxLayout(task_card)
-        task_lay.setContentsMargins(14, 12, 14, 12)
-        task_lay.setSpacing(8)
+        task_lay.setContentsMargins(14, 10, 14, 10)
+        task_lay.setSpacing(6)
         task_hdr = QLabel("INTEGRATION")
         task_hdr.setObjectName("SectionHeading")
         task_lay.addWidget(task_hdr)
@@ -355,22 +705,59 @@ class OptionsPage(QWidget):
         self.desktop_cb: QCheckBox | None = None
         if manifest.install.shortcuts.desktop:
             self.desktop_cb = QCheckBox(manifest.install.shortcuts.desktop_label)
-            self.desktop_cb.setChecked(manifest.install.shortcuts.desktop_default_checked)
+            self.desktop_cb.setChecked(
+                default_desktop if default_desktop is not None else manifest.install.shortcuts.desktop_default_checked
+            )
             task_lay.addWidget(self.desktop_cb)
 
         self.path_cb: QCheckBox | None = None
         if manifest.install.add_to_path.enabled:
             self.path_cb = QCheckBox(manifest.install.add_to_path.label)
-            self.path_cb.setChecked(manifest.install.add_to_path.default_checked)
+            self.path_cb.setChecked(
+                default_path if default_path is not None else manifest.install.add_to_path.default_checked
+            )
             task_lay.addWidget(self.path_cb)
 
-        if self.desktop_cb is None and self.path_cb is None:
-            info = QLabel("Standard user integration will be configured automatically.")
+        self.auto_update_cb: QCheckBox | None = None
+        if manifest.online.enabled and manifest.online.auto_update.enabled and manifest.online.auto_update.allow_user_opt_out:
+            hrs = manifest.online.auto_update.interval_hours
+            self.auto_update_cb = QCheckBox(f"Automatically check for updates every {hrs} hours (via PackWrx)")
+            self.auto_update_cb.setChecked(
+                default_auto_update
+                if default_auto_update is not None
+                else manifest.online.auto_update.default_checked
+            )
+            task_lay.addWidget(self.auto_update_cb)
+
+        if self.desktop_cb is None and self.path_cb is None and self.auto_update_cb is None:
+            info = QLabel("Standard system integration will be configured automatically.")
             info.setObjectName("MutedLabel")
             task_lay.addWidget(info)
 
         layout.addWidget(task_card)
         layout.addStretch(1)
+        self.refresh_existing()
+
+    def _on_scope_toggled(self) -> None:
+        new_scope = "machine" if (self.machine_scope_rb and self.machine_scope_rb.isChecked()) else "user"
+        if new_scope == self._scope:
+            return
+        self._scope = new_scope
+        plat = "windows" if os.name == "nt" else "linux"
+        new_default = str(default_install_dir(self._manifest, plat, scope=new_scope))
+        self._updating_dir_programmatically = True
+        try:
+            self.dir_input.setText(new_default)
+        finally:
+            self._updating_dir_programmatically = False
+        self._update_space_label()
+        self.refresh_existing()
+        self.scope_changed.emit(new_scope)
+
+    def _on_dir_changed(self) -> None:
+        self._update_space_label()
+        if not self._updating_dir_programmatically:
+            self.refresh_existing()
 
     def _browse_dir(self) -> None:
         chosen = QFileDialog.getExistingDirectory(self, "Select Install Directory", self.dir_input.text())
@@ -386,6 +773,76 @@ class OptionsPage(QWidget):
             self.space_label.setText(f"Available disk space: {free_gb:.1f} GB")
         except Exception:
             self.space_label.setText("")
+
+    def refresh_existing(self) -> None:
+        if not self._manifest.install.detect_existing_install:
+            self._existing_installations = []
+            self.existing_card.setVisible(False)
+            self.requirements_changed.emit()
+            return
+
+        target_text = self.dir_input.text().strip()
+        target_path = Path(target_text) if target_text else default_install_dir(self._manifest, scope=self._scope)
+        if self._existing_fn is not None:
+            found = self._existing_fn(target_path)
+        else:
+            found = detect_existing_installations(self._manifest, target_dir=target_path)
+
+        self._existing_installations = found
+        if not found:
+            self.existing_card.setVisible(False)
+            self.replace_confirm_cb.setChecked(False)
+            self.requirements_changed.emit()
+            return
+
+        notice = format_existing_install_notice(found[0], self._manifest.app.version)
+        policy = self._manifest.install.replace_existing_policy
+        if policy == "abort":
+            self.existing_detail_lbl.setText(
+                notice + "\n\nThis installer is configured to abort when an existing version is present."
+            )
+            self.replace_confirm_cb.setVisible(False)
+        elif policy == "auto":
+            self.existing_detail_lbl.setText(notice)
+            self.replace_confirm_cb.setVisible(False)
+            self.replace_confirm_cb.setChecked(True)
+        else:
+            self.existing_detail_lbl.setText(notice)
+            self.replace_confirm_cb.setVisible(True)
+            if self._default_replace is True:
+                self.replace_confirm_cb.setChecked(True)
+
+        self.existing_card.setVisible(True)
+        self.requirements_changed.emit()
+
+    def selected_scope(self) -> str:
+        if self.machine_scope_rb is not None and self.machine_scope_rb.isChecked():
+            return "machine"
+        return self._scope
+
+    def auto_update_enabled(self) -> bool:
+        if self.auto_update_cb is not None:
+            return self.auto_update_cb.isChecked()
+        return bool(self._manifest.online.enabled and self._manifest.online.auto_update.enabled)
+
+    def has_existing_install(self) -> bool:
+        return bool(self._existing_installations)
+
+    def existing_installations(self) -> list[ExistingInstallation]:
+        return list(self._existing_installations)
+
+    def replace_confirmed(self) -> bool:
+        if not self._existing_installations:
+            return True
+        policy = self._manifest.install.replace_existing_policy
+        if policy == "auto":
+            return True
+        if policy == "abort":
+            return False
+        return self.replace_confirm_cb.isChecked()
+
+    def can_proceed(self) -> bool:
+        return self.replace_confirmed()
 
     def selected_components(self) -> set[str]:
         return {cid for cid, cb in self._component_boxes.items() if cb.isChecked()}
@@ -503,6 +960,7 @@ class FinishPage(QWidget):
 
     def __init__(self, manifest: PackWrxManifest, theme: ResolvedTheme, logo_path: Path | None) -> None:
         super().__init__()
+        self._manifest = manifest
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(14)
@@ -523,10 +981,10 @@ class FinishPage(QWidget):
         badge.setStyleSheet(f"color: {theme.success}; font-size: 11px; font-weight: 700; letter-spacing: 0.7px;")
         col.addWidget(badge)
 
-        title = QLabel(f"{manifest.app.effective_display_name} v{manifest.app.version} is ready")
-        title.setObjectName("PageTitle")
-        title.setWordWrap(True)
-        col.addWidget(title)
+        self.title_lbl = QLabel(f"{manifest.app.effective_display_name} v{manifest.app.version} is ready")
+        self.title_lbl.setObjectName("PageTitle")
+        self.title_lbl.setWordWrap(True)
+        col.addWidget(self.title_lbl)
 
         sub = QLabel(f"Installed cleanly for {manifest.app.publisher}.")
         sub.setObjectName("PageSubtitle")
@@ -569,6 +1027,10 @@ class FinishPage(QWidget):
             layout.addLayout(links_row)
 
         layout.addStretch(1)
+
+    def set_installed_version(self, version: str | None) -> None:
+        ver = (version or "").strip() or self._manifest.app.version
+        self.title_lbl.setText(f"{self._manifest.app.effective_display_name} v{ver} is ready")
 
 
 class UninstallConfirmPage(QWidget):

@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import re
-import ssl
+import shutil
 import subprocess
 import tempfile
 import urllib.error
@@ -18,8 +18,12 @@ from typing import Any
 
 from packwrx import __version__
 from packwrx.engine.receipt import InstallReceipt
+from packwrx.engine.remote import _NoHttpsDowngradeRedirectHandler, _create_ssl_context
+from packwrx.engine.security import redact_secrets
 
 DEFAULT_DOWNLOADS_API = "https://www.honeadevwrx.com/api/downloads?product=packwrx"
+_MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+_MAX_ASSET_BYTES = 4 * 1024 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,7 +111,14 @@ def detect_packwrx_install(search_roots: list[Path] | None = None) -> tuple[str,
 def _validate_https_url(url: str) -> None:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme.lower() != "https" or not parsed.netloc:
-        raise ValueError(f"Refusing non-HTTPS update URL: {url}")
+        raise ValueError(f"Refusing non-HTTPS update URL: {redact_secrets(url)}")
+
+
+def _build_https_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(
+        _NoHttpsDowngradeRedirectHandler(),
+        urllib.request.HTTPSHandler(context=_create_ssl_context(verify_tls=True)),
+    )
 
 
 def _parse_asset(raw: Any) -> RemoteAsset | None:
@@ -140,8 +151,8 @@ def check_for_updates(
             api_url,
             headers={"Accept": "application/json", "User-Agent": f"PackWrx/{cur_ver}"},
         )
-        ctx = ssl.create_default_context()
-        with urllib.request.urlopen(req, timeout=timeout_sec, context=ctx) as resp:
+        opener = _build_https_opener()
+        with opener.open(req, timeout=timeout_sec) as resp:
             if resp.status != 200:
                 return UpdateCheckResult(
                     status="error",
@@ -150,12 +161,15 @@ def check_for_updates(
                     install_kind=install_kind,
                     install_dir=install_dir,
                 )
-            payload = json.loads(resp.read().decode("utf-8"))
+            raw = resp.read(_MAX_MANIFEST_BYTES + 1)
+            if len(raw) > _MAX_MANIFEST_BYTES:
+                raise ValueError(f"Update manifest exceeds {_MAX_MANIFEST_BYTES} byte limit")
+            payload = json.loads(raw.decode("utf-8"))
     except urllib.error.URLError as exc:
         return UpdateCheckResult(
             status="error",
             current_version=cur_ver,
-            message=f"Unable to reach update server: {exc.reason}",
+            message=f"Unable to reach update server: {redact_secrets(str(exc.reason))}",
             install_kind=install_kind,
             install_dir=install_dir,
         )
@@ -163,7 +177,7 @@ def check_for_updates(
         return UpdateCheckResult(
             status="error",
             current_version=cur_ver,
-            message=f"Failed checking for updates: {exc}",
+            message=f"Failed checking for updates: {redact_secrets(str(exc))}",
             install_kind=install_kind,
             install_dir=install_dir,
         )
@@ -182,7 +196,7 @@ def check_for_updates(
     notes_url = release.get("releaseNotesUrl")
     assets = release.get("assets") or {}
     preferred_key = "windowsInstaller" if plat == "windows" else "linuxInstaller"
-    fallback_key = "windowsPortable" if plat == "windows" else "linuxTarGz"
+    fallback_key = "windowsOnlineInstaller" if plat == "windows" else "linuxOnlineInstaller"
     selected = _parse_asset(assets.get(preferred_key)) or _parse_asset(assets.get(fallback_key))
 
     if not latest_ver:
@@ -221,25 +235,47 @@ def check_for_updates(
 def download_and_verify_asset(asset: RemoteAsset, dest_dir: Path | None = None, timeout_sec: float = 120.0) -> Path:
     """Download a release asset over HTTPS and verify its SHA-256 digest."""
     _validate_https_url(asset.url)
-    target_dir = dest_dir or (Path(tempfile.gettempdir()) / "HoneaDevWrxUpdates" / "packwrx")
+    target_dir = dest_dir or Path(tempfile.mkdtemp(prefix="packwrx-upd-"))
     target_dir.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(target_dir, 0o700)
+        except OSError:
+            pass
     safe_name = Path(asset.file_name).name
     dest_path = target_dir / safe_name
+    part_path = target_dir / f"{safe_name}.part"
 
     req = urllib.request.Request(asset.url, headers={"User-Agent": f"PackWrx/{__version__}"})
-    ctx = ssl.create_default_context()
+    opener = _build_https_opener()
     digest = hashlib.sha256()
-    with urllib.request.urlopen(req, timeout=timeout_sec, context=ctx) as resp, dest_path.open("wb") as out:
-        while chunk := resp.read(1024 * 64):
-            out.write(chunk)
-            digest.update(chunk)
+    total_bytes = 0
+    try:
+        with opener.open(req, timeout=timeout_sec) as resp, part_path.open("wb") as out:
+            while chunk := resp.read(1024 * 64):
+                total_bytes += len(chunk)
+                if total_bytes > _MAX_ASSET_BYTES:
+                    raise ValueError(
+                        f"Downloaded asset {safe_name} exceeds maximum permitted size ({_MAX_ASSET_BYTES} bytes)"
+                    )
+                out.write(chunk)
+                digest.update(chunk)
 
-    actual_sha = digest.hexdigest().lower()
-    if actual_sha != asset.sha256.lower():
-        dest_path.unlink(missing_ok=True)
-        raise ValueError(
-            f"SHA-256 verification failed for {safe_name}: expected {asset.sha256}, got {actual_sha}"
-        )
+        if asset.size_bytes > 0 and total_bytes != asset.size_bytes:
+            raise ValueError(
+                f"Size mismatch for {safe_name}: expected {asset.size_bytes} bytes, got {total_bytes}"
+            )
+
+        actual_sha = digest.hexdigest().lower()
+        if actual_sha != asset.sha256.lower():
+            part_path.unlink(missing_ok=True)
+            raise ValueError(
+                f"SHA-256 verification failed for {safe_name}: expected {asset.sha256}, got {actual_sha}"
+            )
+        os.replace(part_path, dest_path)
+    except Exception:
+        part_path.unlink(missing_ok=True)
+        raise
 
     if os.name != "nt":
         os.chmod(dest_path, 0o755)
@@ -266,11 +302,14 @@ def install_update(
         )
 
     downloaded = download_and_verify_asset(res.asset)
-    args = [str(downloaded), "--silent", "--close-apps", "--no-restart", "--autoupdate"]
-    if res.install_dir:
-        args.extend(["--dir", str(res.install_dir)])
+    try:
+        args = [str(downloaded), "--silent", "--close-apps", "--no-restart", "--autoupdate"]
+        if res.install_dir:
+            args.extend(["--dir", str(res.install_dir)])
 
-    proc = subprocess.run(args, check=False)
-    if proc.returncode != 0:
-        return (False, f"Installer exited with code {proc.returncode}.")
-    return (True, f"Updated PackWrx cleanly to {res.latest_version}.")
+        proc = subprocess.run(args, check=False)
+        if proc.returncode != 0:
+            return (False, f"Installer exited with code {proc.returncode}.")
+        return (True, f"Updated PackWrx cleanly to {res.latest_version}.")
+    finally:
+        shutil.rmtree(downloaded.parent, ignore_errors=True)

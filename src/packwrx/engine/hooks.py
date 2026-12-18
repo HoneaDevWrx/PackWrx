@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import inspect
 import os
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +28,14 @@ class InstallContext:
     add_to_path: bool = False
     create_desktop_shortcut: bool = False
     platform: str = field(default_factory=lambda: "windows" if os.name == "nt" else "linux")
+    scope: str = "user"
+    enable_auto_update: bool = False
+    replace_existing_confirmed: bool = False
+    existing_installations: list[Any] = field(default_factory=list)
+    remote_credentials: Any | None = None
+    persist_remote_credentials: bool = True
+    pre_downloaded_payload: Path | None = None
+    pre_downloaded_components: dict[str, tuple[Path, str | None, str | None, str]] = field(default_factory=dict)
     log_callback: Callable[[str], None] | None = None
     progress_callback: Callable[[int, str], None] | None = None
     installed_files: list[str] = field(default_factory=list)
@@ -76,12 +85,24 @@ def load_hooks(
     if not script_rel:
         return PackWrxHooks(), None
 
+    bundle_resolved = bundle_dir.resolve()
     candidates = [
         bundle_dir / "hooks" / Path(script_rel).name,
         bundle_dir / script_rel,
-        Path(script_rel),
     ]
-    script_path = next((p for p in candidates if p.is_file()), None)
+    if not getattr(sys, "frozen", False):
+        candidates.append(Path(script_rel))
+    script_path: Path | None = None
+    for cand in candidates:
+        try:
+            resolved_cand = cand.resolve()
+        except OSError:
+            continue
+        if getattr(sys, "frozen", False) and resolved_cand != bundle_resolved and bundle_resolved not in resolved_cand.parents:
+            continue
+        if resolved_cand.is_file():
+            script_path = resolved_cand
+            break
     if script_path is None:
         raise FileNotFoundError(f"Configured PackWrx hooks script not found: {script_rel}")
 

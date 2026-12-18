@@ -1,8 +1,7 @@
 param(
     [string]$Version = "1.0.0",
     [string]$Runtime = "win-x64",
-    [string]$OutputDir = "",
-    [string]$AzureMetadataPath = ""
+    [string]$OutputDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -42,11 +41,13 @@ Get-ChildItem -Path $PkgStage -Recurse -Directory -Force |
     Where-Object { $_.Name -in '__pycache__', '.pytest_cache', '.venv', 'build', 'dist', 'artifacts' -or $_.Name -like '*.egg-info' } |
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText((Join-Path $StageDir ".packwrx-version"), $CleanVersion, $utf8NoBom)
+
 $CmdWrapper = @'
 @echo off
 setlocal enabledelayedexpansion
 for %%I in ("%~dp0..") do set "PACKWRX_HOME=%%~fI"
-set "VENV_PY=%PACKWRX_HOME%\.venv\Scripts\python.exe"
 
 if defined PACKWRX_PYTHON (
   if exist "%PACKWRX_PYTHON%" (
@@ -55,12 +56,27 @@ if defined PACKWRX_PYTHON (
   )
 )
 
-if not exist "%VENV_PY%" (
+set "VENV_DIR=%PACKWRX_HOME%\.venv"
+type nul > "%PACKWRX_HOME%\.write-test" 2>nul
+if errorlevel 1 (
+  set "VENV_DIR=%LOCALAPPDATA%\PackWrx\venv"
+) else (
+  del /q "%PACKWRX_HOME%\.write-test" >nul 2>nul
+)
+set "VENV_PY=%VENV_DIR%\Scripts\python.exe"
+set "NEEDS_VENV=0"
+if not exist "%VENV_PY%" set "NEEDS_VENV=1"
+if exist "%PACKWRX_HOME%\.packwrx-version" (
+  fc /b "%PACKWRX_HOME%\.packwrx-version" "%VENV_DIR%\.packwrx-version" >nul 2>nul
+  if errorlevel 1 set "NEEDS_VENV=1"
+)
+
+if "!NEEDS_VENV!"=="1" (
   where py >nul 2>nul
   if !ERRORLEVEL! EQU 0 (
-    py -3 -m venv "%PACKWRX_HOME%\.venv"
+    py -3 -m venv "%VENV_DIR%"
   ) else (
-    python -m venv "%PACKWRX_HOME%\.venv"
+    python -m venv "%VENV_DIR%"
   )
   if !ERRORLEVEL! NEQ 0 (
     echo ERROR: Python 3.11+ is required to initialize PackWrx on first run. 1>&2
@@ -68,51 +84,63 @@ if not exist "%VENV_PY%" (
   )
   "%VENV_PY%" -m pip install --upgrade pip
   if !ERRORLEVEL! NEQ 0 exit /b !ERRORLEVEL!
-  "%VENV_PY%" -m pip install "%PACKWRX_HOME%\package"
+  "%VENV_PY%" -m pip install --upgrade "%PACKWRX_HOME%\package"
   if !ERRORLEVEL! NEQ 0 exit /b !ERRORLEVEL!
+  if exist "%PACKWRX_HOME%\.packwrx-version" (
+    copy /y "%PACKWRX_HOME%\.packwrx-version" "%VENV_DIR%\.packwrx-version" >nul
+  )
 )
 
 "%VENV_PY%" -m packwrx %*
 exit /b !ERRORLEVEL!
 '@
-$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText((Join-Path $BinStage "packwrx.cmd"), ($CmdWrapper -replace "`r?`n", "`r`n"), $utf8NoBom)
 
 $PackWrxManifest = Join-Path $RepoRoot "installer\packwrx.packwrx.json"
-$SetupFileName = "PackWrx-Setup-$CleanVersion-$Runtime.exe"
-$SetupExe = Join-Path $OutputDir $SetupFileName
-$PortableZip = Join-Path $OutputDir "PackWrx-$CleanVersion-$Runtime-portable.zip"
+$PayloadFileName = "PackWrx-$CleanVersion-$Runtime.7z"
+$PayloadPath = Join-Path $OutputDir $PayloadFileName
+$OfflineFileName = "PackWrx-Setup-$CleanVersion-$Runtime.exe"
+$OfflineExe = Join-Path $OutputDir $OfflineFileName
+$OnlineFileName = "PackWrx-Online-Setup-$CleanVersion-$Runtime.exe"
+$OnlineExe = Join-Path $OutputDir $OnlineFileName
 
-if (Test-Path $PortableZip) { Remove-Item $PortableZip -Force }
-Compress-Archive -Path (Join-Path $StageDir "*") -DestinationPath $PortableZip -CompressionLevel Optimal
-Write-Host "Created Windows Portable Zip: $PortableZip" -ForegroundColor Green
-
-$localVenvPy = Join-Path $RepoRoot ".venv\Scripts\python.exe"
-$packwrxExe = Get-Command packwrx -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
-
-Write-Host "Building PackWrx modern Windows self-installer ($SetupFileName)..." -ForegroundColor Cyan
-if (-not [string]::IsNullOrWhiteSpace($env:PACKWRX_PYTHON) -and (Test-Path $env:PACKWRX_PYTHON)) {
-    & $env:PACKWRX_PYTHON -m packwrx build $PackWrxManifest --version $CleanVersion --source-dir $StageDir --output-dir $OutputDir --output-name $SetupFileName --platform windows
-} elseif (Test-Path $localVenvPy) {
-    & $localVenvPy -m packwrx build $PackWrxManifest --version $CleanVersion --source-dir $StageDir --output-dir $OutputDir --output-name $SetupFileName --platform windows
-} elseif ($packwrxExe) {
-    & $packwrxExe build $PackWrxManifest --version $CleanVersion --source-dir $StageDir --output-dir $OutputDir --output-name $SetupFileName --platform windows
-} else {
-    & python -m packwrx build $PackWrxManifest --version $CleanVersion --source-dir $StageDir --output-dir $OutputDir --output-name $SetupFileName --platform windows
-}
-if ($LASTEXITCODE -ne 0) { throw "PackWrx self-installer build failed with exit code $LASTEXITCODE" }
-
-if (-not (Test-Path $SetupExe)) {
-    throw "Expected installer not found at $SetupExe"
+function Invoke-PackWrxCli {
+    param([string[]]$CliArgs)
+    $localVenvPy = Join-Path $RepoRoot ".venv\Scripts\python.exe"
+    $packwrxExe = Get-Command packwrx -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+    if (-not [string]::IsNullOrWhiteSpace($env:PACKWRX_PYTHON) -and (Test-Path $env:PACKWRX_PYTHON)) {
+        & $env:PACKWRX_PYTHON -m packwrx @CliArgs
+    } elseif (Test-Path $localVenvPy) {
+        & $localVenvPy -m packwrx @CliArgs
+    } elseif ($packwrxExe) {
+        & $packwrxExe @CliArgs
+    } else {
+        & python -m packwrx @CliArgs
+    }
+    if ($LASTEXITCODE -ne 0) { throw "PackWrx command ($($CliArgs[0])) failed with exit code $LASTEXITCODE" }
 }
 
-Get-ChildItem -Path $OutputDir -File |
-    Where-Object { $_.Name -in $SetupFileName, (Split-Path $PortableZip -Leaf) } |
+if (Test-Path $PayloadPath) { Remove-Item $PayloadPath -Force }
+Write-Host "Creating internal .7z release payload ($PayloadFileName)..." -ForegroundColor Cyan
+Invoke-PackWrxCli @("archive", $StageDir, $PayloadPath, "--format", "7z")
+if (-not (Test-Path $PayloadPath)) { throw "Expected payload archive not found at $PayloadPath" }
+
+Write-Host "Building PackWrx modern Windows Offline Installer ($OfflineFileName)..." -ForegroundColor Cyan
+Invoke-PackWrxCli @("build", $PackWrxManifest, "--version", $CleanVersion, "--archive", $PayloadPath, "--output-dir", $OutputDir, "--output-name", $OfflineFileName, "--platform", "windows")
+if (-not (Test-Path $OfflineExe)) { throw "Expected offline installer not found at $OfflineExe" }
+
+Write-Host "Building PackWrx modern Windows Online Installer ($OnlineFileName)..." -ForegroundColor Cyan
+Invoke-PackWrxCli @("build", $PackWrxManifest, "--version", $CleanVersion, "--online", "--output-dir", $OutputDir, "--output-name", $OnlineFileName, "--platform", "windows")
+if (-not (Test-Path $OnlineExe)) { throw "Expected online installer not found at $OnlineExe" }
+
+$SumsLines = Get-ChildItem -Path $OutputDir -File |
+    Where-Object { $_.Name -in $OfflineFileName, $OnlineFileName, $PayloadFileName } |
     Sort-Object Name |
     ForEach-Object {
         $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
         "$h  $($_.Name)"
-    } | Set-Content -Path (Join-Path $OutputDir "SHA256SUMS-windows.txt") -Encoding UTF8
+    }
+[System.IO.File]::WriteAllText((Join-Path $OutputDir "SHA256SUMS-windows.txt"), (($SumsLines -join "`n") + "`n"), $utf8NoBom)
 
-Write-Host "PackWrx Windows distributables ready in: $OutputDir" -ForegroundColor Green
+Write-Host "PackWrx Windows installers & payload ready in: $OutputDir" -ForegroundColor Green
 Get-ChildItem -Path $OutputDir -File | Select-Object Name, Length

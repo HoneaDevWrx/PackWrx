@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,127}$")
+_SAFE_EXE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
 class AppMetadata(BaseModel):
@@ -30,6 +34,16 @@ class AppMetadata(BaseModel):
     license_file: str | None = Field(default=None, description="Path to license text/markdown file to bundle")
     app_type: Literal["gui", "cli"] = Field(default="gui")
 
+    @field_validator("id")
+    @classmethod
+    def _validate_app_id(cls, value: str) -> str:
+        clean = value.strip()
+        if ".." in clean or not _SAFE_ID_RE.match(clean):
+            raise ValueError(
+                f"Invalid app.id '{value}': must match ^[A-Za-z0-9][A-Za-z0-9._-]{{1,127}}$ without path traversal."
+            )
+        return clean
+
     @property
     def effective_display_name(self) -> str:
         return self.display_name or self.name
@@ -48,11 +62,6 @@ class PayloadConfig(BaseModel):
     main_executable: str = Field(..., min_length=1, description="Relative executable path on Windows (or default)")
     linux_executable: str | None = Field(default=None, description="Relative executable path on Linux")
     close_processes: list[str] = Field(default_factory=list, description="Executable names to gracefully close before install/uninstall")
-
-    @model_validator(mode="after")
-    def _ensure_source_or_archive(self) -> PayloadConfig:
-        # Both may be omitted in manifest template if supplied via CLI --source-dir / --archive at build time.
-        return self
 
     def executable_for_platform(self, platform_name: str) -> str:
         if platform_name == "linux":
@@ -124,7 +133,13 @@ class InstallConfig(BaseModel):
 
     windows_default_dir: str = Field(default="{localappdata}\\Programs\\{app_name}")
     linux_default_dir: str = Field(default="~/.local/share/{app_slug}")
+    windows_machine_default_dir: str = Field(default="{programfiles}\\{app_name}")
+    linux_machine_default_dir: str = Field(default="/opt/{app_slug}")
     scope: Literal["user", "machine"] = Field(default="user")
+    allow_scope_selection: bool = False
+    require_elevation: bool = False
+    detect_existing_install: bool = True
+    replace_existing_policy: Literal["prompt", "auto", "abort"] = "prompt"
     allow_custom_dir: bool = True
     shortcuts: ShortcutsConfig = Field(default_factory=ShortcutsConfig)
     add_to_path: AddToPathConfig = Field(default_factory=AddToPathConfig)
@@ -148,6 +163,9 @@ class PackageComponent(BaseModel):
     archive_path: str | None = None
     subpath: str | None = None
     size_mb: float | None = None
+    sha256: str | None = None
+    version: str | None = None
+    remote_path: str | None = None
 
 
 class DependencyRule(BaseModel):
@@ -261,6 +279,164 @@ class UninstallerConfig(BaseModel):
     mode: Literal["gui", "script", "none"] = "gui"
     executable_name: str = "uninstall"
 
+    @field_validator("executable_name")
+    @classmethod
+    def _validate_executable_name(cls, value: str) -> str:
+        clean = value.strip()
+        if ".." in clean or not _SAFE_EXE_NAME_RE.match(clean):
+            raise ValueError(
+                f"Invalid executable_name '{value}': must match ^[A-Za-z0-9._-]{{1,64}}$."
+            )
+        return clean
+
+
+class OnlineAuthConfig(BaseModel):
+    """Authentication configuration for online payload and update sources."""
+
+    model_config = ConfigDict(extra="allow")
+
+    mode: Literal["none", "credentials", "access_key", "sas_token", "bearer_token", "ssh_key"] = "none"
+    require_user_prompt: bool = False
+    prompt_message: str | None = None
+    username: str | None = None
+    password: str | None = None
+    access_key_id: str | None = None
+    secret_access_key: str | None = None
+    session_token: str | None = None
+    sas_token: str | None = None
+    bearer_token: str | None = None
+    api_key_header: str = "X-API-Key"
+    private_key_path: str | None = None
+    private_key_passphrase: str | None = None
+    host_key_sha256: str | None = None
+    persist_prompted_credentials: bool = True
+
+    def secret_values(self) -> list[str]:
+        """Return all non-empty secret strings for diagnostic redaction."""
+        raw = [
+            self.password,
+            self.secret_access_key,
+            self.session_token,
+            self.sas_token,
+            self.bearer_token,
+            self.private_key_passphrase,
+        ]
+        return [s for s in raw if s]
+
+    def sanitized_copy(self) -> OnlineAuthConfig:
+        """Return a copy with all secret values stripped for on-disk manifest persistence."""
+        return self.model_copy(
+            update={
+                "password": None,
+                "secret_access_key": None,
+                "session_token": None,
+                "sas_token": None,
+                "bearer_token": None,
+                "private_key_passphrase": None,
+            }
+        )
+
+
+class AutoUpdateConfig(BaseModel):
+    """Periodic update check & application lifecycle managed by PackWrx."""
+
+    model_config = ConfigDict(extra="allow")
+
+    enabled: bool = True
+    interval_hours: int = Field(default=6, ge=1, le=720)
+    check_on_logon: bool = True
+    mode: Literal["notify", "auto", "check_only"] = "notify"
+    defer_if_running: bool = True
+    allow_user_opt_out: bool = True
+    default_checked: bool = True
+    relaunch_if_was_running: bool = True
+    updater_executable_name: str = "packwrx-updater"
+
+    @field_validator("updater_executable_name")
+    @classmethod
+    def _validate_updater_name(cls, value: str) -> str:
+        clean = value.strip()
+        if ".." in clean or not _SAFE_EXE_NAME_RE.match(clean):
+            raise ValueError(
+                f"Invalid updater_executable_name '{value}': must match ^[A-Za-z0-9._-]{{1,64}}$."
+            )
+        return clean
+
+
+class OnlineConfig(BaseModel):
+    """Remote payload source and managed online update configuration."""
+
+    model_config = ConfigDict(extra="allow")
+
+    enabled: bool = False
+    provider: Literal["https", "http", "url", "ftp", "ftps", "sftp", "azure_blob", "aws_s3"] = "https"
+    url: str | None = None
+    manifest_path: str = "latest.json"
+    manifest_format: Literal["auto", "packwrx", "hdw_downloads"] = "auto"
+    asset_preference: Literal["auto", "archive", "installer"] = "auto"
+    product_slug: str | None = None
+    allow_insecure_http: bool = False
+    verify_tls: bool = True
+    timeout_sec: float = Field(default=30.0, ge=5.0, le=600.0)
+    custom_headers: dict[str, str] = Field(default_factory=dict)
+
+    # FTP / FTPS / SFTP settings
+    host: str | None = None
+    port: int | None = Field(default=None, ge=1, le=65535)
+    remote_path: str = "/"
+    passive_mode: bool = True
+
+    # Azure Blob Storage settings
+    azure_account: str | None = None
+    azure_container: str | None = None
+    azure_prefix: str = ""
+    azure_endpoint: str | None = None
+    azure_connection_string: str | None = None
+
+    # AWS S3 (and S3-compatible) settings
+    aws_bucket: str | None = None
+    aws_region: str = "us-east-1"
+    aws_prefix: str = ""
+    aws_endpoint_url: str | None = None
+    aws_path_style: bool = False
+
+    auth: OnlineAuthConfig = Field(default_factory=OnlineAuthConfig)
+    auto_update: AutoUpdateConfig = Field(default_factory=AutoUpdateConfig)
+    fallback_to_bundled_payload: bool = False
+    prefer_online_over_bundled: bool = False
+    allow_user_connection_override: bool = False
+
+    @model_validator(mode="after")
+    def _validate_provider_fields(self) -> OnlineConfig:
+        if not self.enabled:
+            return self
+        prov = self.provider
+        if prov in ("https", "http", "url"):
+            if not self.url or not self.url.strip():
+                raise ValueError(f"online.url is required when online.provider='{prov}'.")
+            low_url = self.url.strip().lower()
+            if low_url.startswith("http://") and not self.allow_insecure_http:
+                raise ValueError(
+                    "Refusing insecure http:// online.url without online.allow_insecure_http=true."
+                )
+            if not (low_url.startswith("https://") or low_url.startswith("http://")):
+                raise ValueError(f"online.url must use https:// or http:// (got: {self.url!r}).")
+        elif prov in ("ftp", "ftps", "sftp"):
+            if not self.host or not self.host.strip():
+                raise ValueError(f"online.host is required when online.provider='{prov}'.")
+        elif prov == "azure_blob":
+            has_conn = bool(self.azure_connection_string and self.azure_connection_string.strip())
+            has_acct = bool(self.azure_account and self.azure_account.strip() and self.azure_container and self.azure_container.strip())
+            has_endpt = bool(self.azure_endpoint and self.azure_endpoint.strip())
+            if not (has_conn or has_acct or has_endpt):
+                raise ValueError(
+                    "azure_blob provider requires azure_connection_string, azure_account+azure_container, or azure_endpoint."
+                )
+        elif prov == "aws_s3":
+            if not self.aws_bucket or not self.aws_bucket.strip():
+                raise ValueError("online.aws_bucket is required when online.provider='aws_s3'.")
+        return self
+
 
 class PackWrxManifest(BaseModel):
     """Root PackWrx installer manifest schema (schema_version = 1)."""
@@ -278,6 +454,7 @@ class PackWrxManifest(BaseModel):
     custom_pages: list[CustomPageConfig] = Field(default_factory=list)
     hooks: HooksConfig = Field(default_factory=HooksConfig)
     uninstaller: UninstallerConfig = Field(default_factory=UninstallerConfig)
+    online: OnlineConfig = Field(default_factory=OnlineConfig)
 
     @classmethod
     def from_file(cls, path: str | Path) -> PackWrxManifest:

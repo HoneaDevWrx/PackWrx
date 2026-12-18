@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 
 from packwrx.builder.version_info import write_windows_version_file
 from packwrx.engine.archive import compute_sha256, create_archive_from_dir
+from packwrx.engine.security import expand_env_placeholders, seal_bundle_credentials
 from packwrx.schema.manifest import PackWrxManifest
 
 # Bloated modules excluded unconditionally to keep generated installers slim and fast to link.
@@ -109,10 +112,17 @@ PYINSTALLER_HIDDEN_IMPORTS: tuple[str, ...] = (
     "packwrx.engine.args",
     "packwrx.engine.archive",
     "packwrx.engine.dependencies",
+    "packwrx.engine.elevation",
+    "packwrx.engine.existing",
     "packwrx.engine.hooks",
     "packwrx.engine.installer",
+    "packwrx.engine.online_updater",
     "packwrx.engine.os_integration",
     "packwrx.engine.receipt",
+    "packwrx.engine.remote",
+    "packwrx.engine.scheduler",
+    "packwrx.engine.security",
+    "packwrx.engine.updater",
     "packwrx.schema",
     "packwrx.schema.manifest",
     "packwrx.themes",
@@ -122,6 +132,7 @@ PYINSTALLER_HIDDEN_IMPORTS: tuple[str, ...] = (
     "packwrx.ui.assets",
     "packwrx.ui.headless",
     "packwrx.ui.pages",
+    "packwrx.ui.updater_dialog",
     "packwrx.ui.widgets",
     "packwrx.ui.wizard",
     "py7zr",
@@ -164,7 +175,7 @@ def _convert_icon_to_ico_subprocess(source_icon: Path, out_ico: Path) -> Path:
     return out_ico
 
 
-def _run_pyinstaller(
+def build_pyinstaller_command(
     entry_script: Path,
     exe_base_name: str,
     dist_dir: Path,
@@ -174,7 +185,12 @@ def _run_pyinstaller(
     icon_ico: Path | None,
     version_file: Path | None,
     console: bool,
-) -> Path:
+    uac_admin: bool = False,
+    extra_hidden_imports: Iterable[str] = (),
+    omit_excludes: set[str] | None = None,
+    extra_excludes: Iterable[str] = (),
+) -> list[str]:
+    """Assemble PyInstaller CLI arguments for installer/uninstaller/updater builds."""
     cmd = [
         sys.executable,
         "-m",
@@ -192,6 +208,9 @@ def _run_pyinstaller(
     else:
         cmd.append("--windowed")
 
+    if uac_admin and os.name == "nt":
+        cmd.append("--uac-admin")
+
     if icon_ico and icon_ico.is_file() and os.name == "nt":
         cmd.append(f"--icon={icon_ico}")
     if version_file and version_file.is_file() and os.name == "nt":
@@ -200,10 +219,15 @@ def _run_pyinstaller(
     for src, dst in add_datas:
         cmd.append(f"--add-data={src}{os.pathsep}{dst}")
 
-    for mod in PYINSTALLER_HIDDEN_IMPORTS:
+    omit = omit_excludes or set()
+    hidden = [m for m in PYINSTALLER_HIDDEN_IMPORTS if m not in extra_excludes]
+    hidden.extend(extra_hidden_imports)
+    for mod in dict.fromkeys(hidden):
         cmd.extend(["--hidden-import", mod])
 
-    for exc in PYINSTALLER_EXCLUDES:
+    excludes = [e for e in PYINSTALLER_EXCLUDES if e not in omit]
+    excludes.extend(extra_excludes)
+    for exc in dict.fromkeys(excludes):
         cmd.extend(["--exclude-module", exc])
 
     # Include PackWrx source root on pathex when running from a source checkout
@@ -211,7 +235,39 @@ def _run_pyinstaller(
     if src_root.name.lower() not in {"site-packages", "dist-packages"}:
         cmd.extend(["--paths", str(src_root)])
     cmd.append(str(entry_script))
+    return cmd
 
+
+def _run_pyinstaller(
+    entry_script: Path,
+    exe_base_name: str,
+    dist_dir: Path,
+    work_dir: Path,
+    spec_dir: Path,
+    add_datas: list[tuple[Path, str]],
+    icon_ico: Path | None,
+    version_file: Path | None,
+    console: bool,
+    uac_admin: bool = False,
+    extra_hidden_imports: Iterable[str] = (),
+    omit_excludes: set[str] | None = None,
+    extra_excludes: Iterable[str] = (),
+) -> Path:
+    cmd = build_pyinstaller_command(
+        entry_script=entry_script,
+        exe_base_name=exe_base_name,
+        dist_dir=dist_dir,
+        work_dir=work_dir,
+        spec_dir=spec_dir,
+        add_datas=add_datas,
+        icon_ico=icon_ico,
+        version_file=version_file,
+        console=console,
+        uac_admin=uac_admin,
+        extra_hidden_imports=extra_hidden_imports,
+        omit_excludes=omit_excludes,
+        extra_excludes=extra_excludes,
+    )
     proc = subprocess.run(cmd, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"PyInstaller failed with exit code {proc.returncode} while building {exe_base_name}")
@@ -220,6 +276,58 @@ def _run_pyinstaller(
     if not expected.is_file():
         raise FileNotFoundError(f"Expected PyInstaller output not found: {expected}")
     return expected
+
+
+def _expand_and_seal_online_auth(manifest: PackWrxManifest, bundle_dir: Path) -> None:
+    """Expand ${ENV_VAR} placeholders at build time, seal secrets to bundle, and strip manifest JSON."""
+    if not manifest.online.enabled:
+        return
+
+    auth = manifest.online.auth
+    expanded_conn = expand_env_placeholders(manifest.online.azure_connection_string)
+    manifest.online.azure_connection_string = None if expanded_conn is None else ""
+    if expanded_conn:
+        # Extract AccountKey / SharedAccessSignature from connection string into sealed secret payload
+        from packwrx.engine.remote import parse_azure_connection_string
+
+        conn_parts = parse_azure_connection_string(expanded_conn)
+        if conn_parts.get("AccountName") and not manifest.online.azure_account:
+            manifest.online.azure_account = conn_parts["AccountName"]
+        if conn_parts.get("BlobEndpoint") and not manifest.online.azure_endpoint:
+            manifest.online.azure_endpoint = conn_parts["BlobEndpoint"]
+        elif conn_parts.get("EndpointSuffix") and not manifest.online.azure_endpoint and manifest.online.azure_account:
+            suffix = conn_parts["EndpointSuffix"].lstrip(".")
+            host_part = suffix if suffix.startswith("blob.") else f"blob.{suffix}"
+            manifest.online.azure_endpoint = f"https://{manifest.online.azure_account}.{host_part}"
+        if conn_parts.get("AccountKey") and not auth.secret_access_key:
+            auth.secret_access_key = conn_parts["AccountKey"]
+        if conn_parts.get("SharedAccessSignature") and not auth.sas_token:
+            auth.sas_token = conn_parts["SharedAccessSignature"]
+
+    secret_fields = {
+        "username": expand_env_placeholders(auth.username),
+        "password": expand_env_placeholders(auth.password),
+        "access_key_id": expand_env_placeholders(auth.access_key_id),
+        "secret_access_key": expand_env_placeholders(auth.secret_access_key),
+        "session_token": expand_env_placeholders(auth.session_token),
+        "sas_token": expand_env_placeholders(auth.sas_token),
+        "bearer_token": expand_env_placeholders(auth.bearer_token),
+        "private_key_path": expand_env_placeholders(auth.private_key_path),
+        "private_key_passphrase": expand_env_placeholders(auth.private_key_passphrase),
+    }
+
+    # Keep non-secret username / access_key_id if desired, or persist all inside sealed envelope and strip secrets
+    auth.username = secret_fields["username"]
+    auth.access_key_id = secret_fields["access_key_id"]
+    auth.private_key_path = secret_fields["private_key_path"]
+
+    if any(v is not None for v in secret_fields.values()):
+        sealed = seal_bundle_credentials(secret_fields, manifest.app.id)
+        (bundle_dir / "credentials.seal").write_bytes(sealed)
+
+    manifest.online.auth = auth.sanitized_copy()
+    if manifest.online.azure_connection_string == "":
+        manifest.online.azure_connection_string = None
 
 
 def build_installer(
@@ -232,8 +340,11 @@ def build_installer(
     platform_override: str | None = None,
     uninstaller_mode_override: str | None = None,
     keep_workdir: bool = False,
+    online_override: bool | None = None,
+    scope_override: str | None = None,
+    allow_scope_selection_override: bool | None = None,
 ) -> Path:
-    """Package a manifest, payload archive, assets, and Python hooks into a single-file installer."""
+    """Package a manifest, payload archive (or online config), assets, and hooks into a single-file installer."""
     manifest_file = Path(manifest_path).resolve()
     manifest_dir = manifest_file.parent
     manifest = PackWrxManifest.from_file(manifest_file)
@@ -242,10 +353,36 @@ def build_installer(
         manifest.app.version = version_override.strip().lstrip("vV")
     if uninstaller_mode_override:
         manifest.uninstaller.mode = uninstaller_mode_override  # type: ignore[assignment]
+    if online_override is not None:
+        manifest.online.enabled = online_override
+        if online_override and not source_dir_override and not archive_override:
+            manifest.online.fallback_to_bundled_payload = False
+        manifest.model_validate(manifest.model_dump())
+    if scope_override is not None:
+        manifest.install.scope = scope_override  # type: ignore[assignment]
+    if allow_scope_selection_override is not None:
+        manifest.install.allow_scope_selection = allow_scope_selection_override
 
     target_platform = platform_override or ("windows" if os.name == "nt" else "linux")
     is_cli_target = manifest.app.app_type == "cli"
-    is_console = is_cli_target and target_platform == "linux"  # Windows uses GUI wizard by default; --headless works on terminal
+    is_console = is_cli_target and target_platform == "linux"
+    uac_admin = bool(
+        target_platform == "windows"
+        and (
+            manifest.install.require_elevation
+            or (manifest.install.scope == "machine" and not manifest.install.allow_scope_selection)
+        )
+    )
+
+    extra_hidden: list[str] = []
+    omit_excludes: set[str] = set()
+    if manifest.online.enabled and manifest.online.provider == "sftp":
+        if importlib.util.find_spec("paramiko") is None:
+            raise ImportError(
+                "Building an SFTP online installer requires paramiko (install via: pip install packwrx[sftp])."
+            )
+        extra_hidden.append("paramiko")
+        omit_excludes.add("cryptography")
 
     out_dir = Path(output_dir).resolve() if output_dir else (manifest_dir / "dist").resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -272,26 +409,14 @@ def build_installer(
         for d in (payload_dir, assets_dir, hooks_dir, uninst_dir):
             d.mkdir(parents=True, exist_ok=True)
 
-        # 1. Resolve or create payload archive
+        # 1. Resolve or create payload archive (optional for pure online installers unless bundled/fallback requested)
         arch_src: Path | None = None
-        if archive_override:
-            arch_src = Path(archive_override).resolve()
-        elif source_dir_override:
-            src_dir = Path(source_dir_override).resolve()
-            ext = manifest.payload.archive_format
-            arch_src = create_archive_from_dir(
-                src_dir,
-                payload_dir / f"payload.{ext}",
-                archive_format=ext,
-                compression_level=manifest.payload.compression_level,
-            )
-        elif manifest.payload.archive_path:
-            cand = _resolve_manifest_relative(manifest_dir, manifest.payload.archive_path)
-            if cand and cand.is_file():
-                arch_src = cand
-        elif manifest.payload.source_dir:
-            src_dir = _resolve_manifest_relative(manifest_dir, manifest.payload.source_dir)
-            if src_dir and src_dir.is_dir():
+        pure_online_build = bool(online_override is True and not source_dir_override and not archive_override)
+        if not pure_online_build:
+            if archive_override:
+                arch_src = Path(archive_override).resolve()
+            elif source_dir_override:
+                src_dir = Path(source_dir_override).resolve()
                 ext = manifest.payload.archive_format
                 arch_src = create_archive_from_dir(
                     src_dir,
@@ -299,30 +424,53 @@ def build_installer(
                     archive_format=ext,
                     compression_level=manifest.payload.compression_level,
                 )
+            elif manifest.payload.archive_path:
+                cand = _resolve_manifest_relative(manifest_dir, manifest.payload.archive_path)
+                if cand and cand.is_file():
+                    arch_src = cand
+            elif manifest.payload.source_dir:
+                src_dir = _resolve_manifest_relative(manifest_dir, manifest.payload.source_dir)
+                if src_dir and src_dir.is_dir():
+                    ext = manifest.payload.archive_format
+                    arch_src = create_archive_from_dir(
+                        src_dir,
+                        payload_dir / f"payload.{ext}",
+                        archive_format=ext,
+                        compression_level=manifest.payload.compression_level,
+                    )
+        else:
+            manifest.payload.archive_path = None
+            manifest.payload.sha256 = None
 
-        if arch_src is None or not arch_src.is_file():
+        pure_online = manifest.online.enabled and not manifest.online.fallback_to_bundled_payload
+        if arch_src is not None and arch_src.is_file():
+            bundled_payload = payload_dir / arch_src.name
+            if not source_dir_override and not archive_override and manifest.payload.sha256:
+                from packwrx.engine.archive import verify_sha256
+
+                verify_sha256(arch_src, manifest.payload.sha256)
+            if arch_src.resolve() != bundled_payload.resolve():
+                shutil.copy2(arch_src, bundled_payload)
+            manifest.payload.archive_path = f"payload/{bundled_payload.name}"
+            manifest.payload.sha256 = compute_sha256(bundled_payload)
+        elif not manifest.online.enabled or manifest.online.fallback_to_bundled_payload:
             raise FileNotFoundError(
                 "No payload archive or source_dir resolved. Provide payload.source_dir / payload.archive_path "
-                "in manifest or pass --source-dir / --archive."
+                "in manifest or pass --source-dir / --archive (or enable online.enabled=true)."
             )
 
-        bundled_payload = payload_dir / arch_src.name
-        if not source_dir_override and not archive_override and manifest.payload.sha256:
-            from packwrx.engine.archive import verify_sha256
-            verify_sha256(arch_src, manifest.payload.sha256)
-        if arch_src.resolve() != bundled_payload.resolve():
-            shutil.copy2(arch_src, bundled_payload)
-        manifest.payload.archive_path = f"payload/{bundled_payload.name}"
-        manifest.payload.sha256 = compute_sha256(bundled_payload)
-
-        # Copy optional component archives
+        # Copy optional component archives under payload/components/<id>/ so main payload discovery never collides
+        comp_root = payload_dir / "components"
         for comp in manifest.packages:
             if comp.archive_path:
                 comp_src = _resolve_manifest_relative(manifest_dir, comp.archive_path)
                 if comp_src and comp_src.is_file():
-                    comp_dst = payload_dir / comp_src.name
+                    comp_sub_dir = comp_root / comp.id
+                    comp_sub_dir.mkdir(parents=True, exist_ok=True)
+                    comp_dst = comp_sub_dir / comp_src.name
                     shutil.copy2(comp_src, comp_dst)
-                    comp.archive_path = f"payload/{comp_dst.name}"
+                    comp.archive_path = f"payload/components/{comp.id}/{comp_dst.name}"
+                    comp.sha256 = compute_sha256(comp_dst)
 
         # 2. Bundle license & branding assets
         if manifest.app.license_file:
@@ -341,15 +489,13 @@ def build_installer(
                     dst_a = assets_dir / src_a.name
                     shutil.copy2(src_a, dst_a)
                     setattr(manifest.branding, attr, f"assets/{dst_a.name}")
-                    if attr == "icon":
-                        if target_platform == "windows":
-                            ico_for_pe = _convert_icon_to_ico_subprocess(dst_a, temp_root / "app.ico")
-                            # Also bundle .ico copy for Windows shortcuts
-                            ico_bundle = assets_dir / f"{dst_a.stem}.ico"
-                            shutil.copy2(ico_for_pe, ico_bundle)
-                            manifest.branding.icon = f"assets/{ico_bundle.name}"
-                            if not manifest.branding.logo:
-                                manifest.branding.logo = f"assets/{dst_a.name}"
+                    if attr == "icon" and target_platform == "windows":
+                        ico_for_pe = _convert_icon_to_ico_subprocess(dst_a, temp_root / "app.ico")
+                        ico_bundle = assets_dir / f"{dst_a.stem}.ico"
+                        shutil.copy2(ico_for_pe, ico_bundle)
+                        manifest.branding.icon = f"assets/{ico_bundle.name}"
+                        if not manifest.branding.logo:
+                            manifest.branding.logo = f"assets/{dst_a.name}"
 
         # 3. Bundle hooks script if provided
         if manifest.hooks.script:
@@ -359,7 +505,9 @@ def build_installer(
                 shutil.copy2(hook_src, hook_dst)
                 manifest.hooks.script = f"hooks/{hook_dst.name}"
 
-        # Write resolved bundled manifest
+        # 4. Expand build-time secret placeholders, seal credentials, strip secrets from manifest.json
+        _expand_and_seal_online_auth(manifest, bundle_dir)
+
         (bundle_dir / "manifest.json").write_text(manifest.to_json(), encoding="utf-8")
 
         runtime_dir = Path(__file__).resolve().parents[1] / "runtime"
@@ -367,7 +515,9 @@ def build_installer(
         if target_platform == "windows":
             ver_file = write_windows_version_file(manifest, temp_root / "version_info.txt", final_filename)
 
-        # 4. Build standalone GUI uninstaller binary first (if mode == gui)
+        # 5. Build standalone GUI uninstaller / updater binary
+        # Never embed --uac-admin on uninstall_entry.py so LeastPrivilege scheduled checks & Start Menu checks launch cleanly;
+        # uninstall_entry elevates dynamically on demand via relaunch_elevated() for uninstall or apply_update.
         if manifest.uninstaller.mode == "gui":
             uninst_base = manifest.uninstaller.executable_name or "uninstall"
             uninst_entry = runtime_dir / "uninstall_entry.py"
@@ -381,11 +531,47 @@ def build_installer(
                 icon_ico=ico_for_pe,
                 version_file=ver_file,
                 console=False,
+                uac_admin=False,
+                extra_hidden_imports=extra_hidden,
+                omit_excludes=omit_excludes,
             )
             if os.name != "nt":
                 os.chmod(built_uninst, 0o755)
+        elif manifest.online.enabled and manifest.online.auto_update.enabled:
+            # Build dedicated lightweight updater binary when uninstaller mode is script/none
+            upd_base = manifest.online.auto_update.updater_executable_name or "packwrx-updater"
+            upd_excludes = (
+                [
+                    "PySide6",
+                    "PySide6.QtSvg",
+                    "packwrx.ui.assets",
+                    "packwrx.ui.pages",
+                    "packwrx.ui.updater_dialog",
+                    "packwrx.ui.widgets",
+                    "packwrx.ui.wizard",
+                ]
+                if is_cli_target
+                else []
+            )
+            built_upd = _run_pyinstaller(
+                entry_script=runtime_dir / "uninstall_entry.py",
+                exe_base_name=upd_base,
+                dist_dir=uninst_dir,
+                work_dir=temp_root / "work_upd",
+                spec_dir=temp_root / "spec_upd",
+                add_datas=[],
+                icon_ico=ico_for_pe,
+                version_file=ver_file,
+                console=is_cli_target,
+                uac_admin=False,
+                extra_hidden_imports=extra_hidden,
+                omit_excludes=omit_excludes,
+                extra_excludes=upd_excludes,
+            )
+            if os.name != "nt":
+                os.chmod(built_upd, 0o755)
 
-        # 5. Build single-file installer executable wrapping bundle_dir
+        # 6. Build single-file installer executable wrapping bundle_dir
         installer_dist = temp_root / "dist_installer"
         built_installer = _run_pyinstaller(
             entry_script=runtime_dir / "entry.py",
@@ -397,6 +583,9 @@ def build_installer(
             icon_ico=ico_for_pe,
             version_file=ver_file,
             console=is_console,
+            uac_admin=uac_admin,
+            extra_hidden_imports=extra_hidden,
+            omit_excludes=omit_excludes,
         )
 
         final_path = out_dir / final_filename

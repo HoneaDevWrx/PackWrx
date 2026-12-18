@@ -2,30 +2,35 @@
 
 ## Overview
 
-PackWrx separates **build-time bundling** (`packwrx.builder`) from **runtime installation/uninstallation** (`packwrx.runtime`, `packwrx.engine`, `packwrx.ui`):
+PackWrx separates **build-time bundling** (`packwrx.builder`) from **runtime installation, updates, and uninstallation** (`packwrx.runtime`, `packwrx.engine`, `packwrx.ui`):
 
 ```mermaid
 flowchart LR
-  Manifest["packwrx.json\n+ assets (SVG/PNG/ICO)\n+ hooks.py\n+ payload dir / .7z / .zip"] --> CLI["packwrx build"]
-  CLI --> Uninst["PyInstaller --onefile\nuninstall[.exe]"]
-  CLI --> Bundle["packwrx_bundle/\nmanifest.json + payload + assets + hooks + uninstaller"]
+  Manifest["packwrx.json\n+ assets + hooks\n+ optional payload + sealed secrets"] --> CLI["packwrx build"]
+  CLI --> Uninst["PyInstaller --onefile\nuninstall / packwrx-updater"]
+  CLI --> Bundle["packwrx_bundle/\nmanifest.json + credentials.seal + assets + hooks"]
   Bundle --> Inst["PyInstaller --onefile\nApp-Setup-ver.exe / .run"]
-  Inst -- "GUI Display" --> Wizard["PySide6 Frameless Wizard\n(InstallerWizard)"]
+  Inst -- "Machine / Non-writable target" --> Elev["Elevation Engine\nWin32 UAC runas / Linux pkexec / sudo"]
+  Elev --> Wizard
+  Inst -- "GUI Display" --> Wizard["PySide6 Frameless Wizard\nWelcome + License + OnlineAuth + Options (with existing-install replace prompt)"]
   Inst -- "--silent / --headless / no DISPLAY" --> Headless["Headless ANSI Runner"]
-  Wizard & Headless --> Engine["InstallEngine\n1. close_processes\n2. before_install hook\n3. SHA-256 + extract\n4. after_extract hook\n5. OS integration + .hdw-install.json\n6. after_install hook"]
+  Wizard & Headless --> Engine["InstallEngine (Locked + Atomic Staged + Rollback)\n1. Detect & backup existing install\n2. Fetch online or resolve bundled payload + SHA-256\n3. Stage extract + remove old packages\n4. Deploy + OS integration + DPAPI/keyfile secrets\n5. Register OS periodic update scheduler\n6. Write .hdw-install.json & Linux index"]
+  Scheduler["Task Scheduler / systemd timer / cron"] --> Uninst
 ```
 
 ## Key Components
 
 | Module | Responsibility |
 | :--- | :--- |
-| `packwrx.schema.manifest` | Pydantic v2 validation for `packwrx.json` |
-| `packwrx.themes.presets` & `stylesheet` | Theme presets (`honeadevwrx`, `vibegalaxy`, `vibegalaxy-cli`, `cmakevis`, `pkgman`, `obsidian-dark`, `daylight-light`) + Qt6 QSS |
-| `packwrx.engine.archive` | `.7z` (LZMA2), `.zip`, and `.tar.gz` extraction with path-traversal protection + SHA-256 verification |
-| `packwrx.engine.dependencies` | Pre-install checks (`command`, `env`, `linux_lib`, `windows_registry`, `python`) |
-| `packwrx.engine.hooks` | Dynamic Python hook loader + `InstallContext` |
-| `packwrx.engine.os_integration` | Process shutdown (`psutil`), Windows shortcuts/Registry/PATH, Linux `.desktop`/icons/symlinks |
-| `packwrx.engine.receipt` | `.hdw-install.json` persistence for uninstall and app self-update detection |
-| `packwrx.engine.installer` | `InstallEngine` & `UninstallEngine` orchestration |
-| `packwrx.ui` | Modern frameless PySide6 wizard + headless ANSI fallback |
-| `packwrx.builder.bundler` | Assembles `packwrx_bundle`, compiles uninstaller & single-file setup executable via PyInstaller |
+| `packwrx.schema.manifest` | Pydantic v2 validation for `packwrx.json`, online providers, auth, auto-update, scope & safety regexes |
+| `packwrx.engine.security` | Install root validation, traversal/symlink-safe paths, secret redaction, Win32 DPAPI & POSIX AEAD credential sealing, exclusive app lock |
+| `packwrx.engine.elevation` | Admin/root checks, Win32 `ShellExecuteExW("runas")`, Linux `pkexec`/`sudo`, encrypted handoff state, loop guard |
+| `packwrx.engine.existing` | Existing installation discovery across receipts, default dirs, `HKCU`/`HKLM` Registry, Linux index, and legacy Inno files |
+| `packwrx.engine.remote` | Online transports (`https`/`http`, `ftp`/`ftps`, `sftp`, `azure_blob` SharedKey/SAS/Bearer, `aws_s3` SigV4) + `packwrx` & `hdw_downloads` manifests |
+| `packwrx.engine.scheduler` | Windows Task Scheduler XML registration and Linux `systemd` user/system timers with `cron` fallback |
+| `packwrx.engine.online_updater` | Unified app update check, skip-version persistence, running-process deferral, and atomic in-place update application |
+| `packwrx.engine.archive` | `.7z` (LZMA2), `.zip`, and `.tar.gz` extraction with symlink blocking, bomb caps, isolated subpath extraction, and SHA-256 verification |
+| `packwrx.engine.os_integration` | Safe ancestor-aware process closing, Windows shortcuts (`-EncodedCommand`), `HKCU`/`HKLM` Registry & PATH, Linux `.desktop`/icons/symlinks/`/etc/profile.d` |
+| `packwrx.engine.installer` | Locked, atomic staged `InstallEngine` (with rollback) and receipt-driven `UninstallEngine` |
+| `packwrx.ui` | Modern frameless PySide6 wizard (`OnlineAuthPage`, scope/existing-install UI), `UpdateDialog`, and headless ANSI fallback |
+| `packwrx.builder.bundler` | Assembles `packwrx_bundle`, expands `${ENV_VAR}` secrets into `credentials.seal`, sets `--uac-admin`, and builds installer/uninstaller/updater executables |

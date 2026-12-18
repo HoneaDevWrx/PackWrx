@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 from packwrx.engine.archive import compute_sha256, create_archive_from_dir
 from packwrx.engine.hooks import InstallContext
-from packwrx.engine.installer import InstallEngine, UninstallEngine
+from packwrx.engine.installer import InstallEngine, UninstallEngine, _build_windows_self_delete_ps
 from packwrx.engine.os_integration import install_linux_desktop_integration
 from packwrx.engine.updater import is_newer_version, parse_version_key
 from packwrx.schema.manifest import PackWrxManifest
@@ -90,3 +92,141 @@ def test_uninstall_removes_nested_subdirectories_cleanly(tmp_path: Path) -> None
     UninstallEngine(manifest, bundle, install_dir).run_uninstall(ctx)
     assert not (install_dir / "mcp-host").exists()
     assert not (install_dir / "vibeglxy.exe").exists()
+
+
+def test_windows_self_delete_ps_retries_and_escapes_quotes() -> None:
+    script = _build_windows_self_delete_ps(
+        r"C:\Program Files\O'Brien\App\uninstall.exe",
+        r"C:\Program Files\O'Brien\App",
+    )
+    assert "Start-Sleep -Milliseconds 500" in script
+    assert "for ($i = 0; $i -lt 40; $i++)" in script
+    assert "O''Brien\\App\\uninstall.exe" in script
+    assert "O''Brien\\App'" in script
+
+
+def test_write_windows_script_uninstaller_emits_retry_and_working_directory(tmp_path: Path) -> None:
+    manifest = PackWrxManifest.model_validate(
+        {
+            "app": {"id": "com.honeadevwrx.test.ps", "name": "PsTest", "version": "1.0.0"},
+            "payload": {"main_executable": "app.exe", "linux_executable": "app"},
+        }
+    )
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    inst_dir = tmp_path / "inst's"
+    inst_dir.mkdir()
+
+    engine = InstallEngine(manifest, bundle)
+    ps_file = engine._write_windows_script_uninstaller(inst_dir, "uninstall", manifest, "user")
+    text = ps_file.read_text(encoding="utf-8")
+    assert "Start-Sleep -Milliseconds 500" in text
+    assert "-WorkingDirectory $parentDir" in text
+    assert "Split-Path -Parent $dir" in text
+
+
+def test_headless_updater_imports_without_pyside6() -> None:
+    code = (
+        "import sys\n"
+        "class _BlockQt:\n"
+        "  def find_spec(self, fullname, path=None, target=None):\n"
+        "    if fullname == 'PySide6' or fullname.startswith('PySide6.'):\n"
+        "      raise ModuleNotFoundError('No module named PySide6')\n"
+        "sys.meta_path.insert(0, _BlockQt())\n"
+        "import packwrx.ui.headless\n"
+        "import packwrx.runtime.uninstall_entry\n"
+        "import packwrx.runtime.entry\n"
+        "print('HEADLESS_OK')\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"STDERR:\n{proc.stderr}"
+    assert "HEADLESS_OK" in proc.stdout
+
+
+def test_self_updater_fallback_size_mismatch_and_uninstaller_corrupt_receipt(tmp_path: Path, monkeypatch) -> None:
+    import packwrx.engine.updater as upd_mod
+    from packwrx.engine.updater import RemoteAsset, check_for_updates, download_and_verify_asset, install_update
+
+    # 1. check_for_updates falls back to windowsOnlineInstaller when windowsInstaller is omitted
+    class _FakeResp:
+        def __init__(self, body: bytes, status: int = 200) -> None:
+            self.status = status
+            self._bio = __import__("io").BytesIO(body)
+
+        def read(self, n: int = -1) -> bytes:
+            return self._bio.read(n)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    manifest_json = {
+        "configured": True,
+        "release": {
+            "version": "99.0.0",
+            "assets": {
+                "windowsOnlineInstaller": {
+                    "fileName": "PackWrx-Online-Setup-99.0.0-win-x64.exe",
+                    "url": "https://cdn.example.com/PackWrx-Online-Setup-99.0.0-win-x64.exe",
+                    "sizeBytes": 4,
+                    "sha256": "a" * 64,
+                }
+            },
+        },
+    }
+    monkeypatch.setattr(
+        upd_mod,
+        "_build_https_opener",
+        lambda: type("O", (), {"open": lambda self, req, timeout=15: _FakeResp(__import__("json").dumps(manifest_json).encode())})(),
+    )
+    res = check_for_updates(current_version="1.0.0", platform_name="windows")
+    assert res.status == "update_available"
+    assert res.asset is not None
+    assert "Online-Setup" in res.asset.file_name
+
+    # 2. Size mismatch triggers failure cleanly
+    bad_asset = RemoteAsset(
+        file_name="PackWrx-Online-Setup-99.0.0-win-x64.exe",
+        url="https://cdn.example.com/PackWrx-Online-Setup-99.0.0-win-x64.exe",
+        size_bytes=999,
+        sha256=compute_sha256(__file__),  # unused
+    )
+    monkeypatch.setattr(
+        upd_mod,
+        "_build_https_opener",
+        lambda: type("O", (), {"open": lambda self, req, timeout=15: _FakeResp(b"tiny")})(),
+    )
+    import pytest
+
+    with pytest.raises(ValueError, match="Size mismatch"):
+        download_and_verify_asset(bad_asset, dest_dir=tmp_path / "dl")
+
+    # 3. install_update cleans temporary directory even when subprocess returns non-zero
+    temp_dl = tmp_path / "tmp_upd" / "PackWrx-Online-Setup-99.0.0-win-x64.exe"
+    temp_dl.parent.mkdir()
+    temp_dl.write_bytes(b"ok")
+    monkeypatch.setattr(upd_mod, "check_for_updates", lambda **k: res)
+    monkeypatch.setattr(upd_mod, "download_and_verify_asset", lambda a: temp_dl)
+    monkeypatch.setattr(upd_mod.subprocess, "run", lambda *a, **k: type("P", (), {"returncode": 2})())
+    ok, _msg = install_update(current_version="1.0.0")
+    assert not ok
+    assert not temp_dl.parent.exists()
+
+    # 4. UninstallEngine survives corrupt .hdw-install.json
+    inst = tmp_path / "corrupt_inst"
+    inst.mkdir()
+    (inst / ".hdw-install.json").write_text("{corrupt json", encoding="utf-8")
+    manifest = PackWrxManifest.model_validate(
+        {
+            "app": {"id": "com.example.corrupt", "name": "CorruptApp"},
+            "payload": {"main_executable": "App.exe"},
+        }
+    )
+    bundle = tmp_path / "b"
+    bundle.mkdir()
+    UninstallEngine(manifest, bundle, inst).run_uninstall(
+        InstallContext(manifest=manifest, bundle_dir=bundle, install_dir=inst, is_silent=True)
+    )
+    assert not (inst / ".hdw-install.json").exists()

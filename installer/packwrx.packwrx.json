@@ -13,10 +13,10 @@
     "tagline": "Modern Pure-Python Cross-Platform Installer Framework (MIT)",
     "description": "Install the PackWrx CLI, Qt6 modern theme presets, PyInstaller bundler, custom page engine, and Python hook toolkit for building single-file Windows .exe and Linux .run application installers.",
     "highlights": [
-      "Zero-UAC per-user install with clean 'packwrx' PATH registration",
+      "Per-User or Global system install (UAC / pkexec) with clean 'packwrx' PATH registration",
       "Modern Qt6 frameless wizard themes, SVG/ICO artwork & headless ANSI fallback",
-      "Supports .7z (LZMA2) & .zip payloads, custom JSON pages & Python install hooks",
-      "Built-in SHA-256 self-updates via 'packwrx update check' & 'packwrx update install'"
+      "Supports Online & Offline installers, existing-install replacement & Python install hooks",
+      "Managed periodic SHA-256 update checks + 'packwrx update check' / 'install'"
     ],
     "copyright": "Copyright (c) 2026 HoneaDevWrx. Released under the MIT License.",
     "license_file": "../LICENSE",
@@ -32,7 +32,12 @@
   "install": {
     "windows_default_dir": "{localappdata}\\Programs\\PackWrx",
     "linux_default_dir": "~/.local/share/packwrx",
+    "windows_machine_default_dir": "{programfiles}\\PackWrx",
+    "linux_machine_default_dir": "/opt/packwrx",
     "scope": "user",
+    "allow_scope_selection": true,
+    "detect_existing_install": true,
+    "replace_existing_policy": "prompt",
     "allow_custom_dir": true,
     "shortcuts": {
       "start_menu": false,
@@ -42,7 +47,7 @@
     "add_to_path": {
       "enabled": true,
       "default_checked": true,
-      "label": "Add 'packwrx' command (bin/) to your user PATH",
+      "label": "Add 'packwrx' command (bin/) to PATH",
       "subdirs": ["bin"]
     },
     "linux_bin_symlinks": [
@@ -96,5 +101,23 @@
   "uninstaller": {
     "mode": "gui",
     "executable_name": "uninstall"
+  },
+  "online": {
+    "enabled": true,
+    "provider": "https",
+    "url": "https://www.honeadevwrx.com/api/downloads?product=packwrx",
+    "manifest_format": "hdw_downloads",
+    "asset_preference": "auto",
+    "product_slug": "packwrx",
+    "fallback_to_bundled_payload": true,
+    "auto_update": {
+      "enabled": true,
+      "interval_hours": 6,
+      "check_on_logon": true,
+      "mode": "check_only",
+      "defer_if_running": true,
+      "allow_user_opt_out": true,
+      "default_checked": true
+    }
   }
 }

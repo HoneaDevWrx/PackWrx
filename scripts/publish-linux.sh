@@ -30,52 +30,83 @@ done
 
 find "$PKG_STAGE" -depth \( -name '__pycache__' -o -name '.pytest_cache' -o -name '.venv' -o -name 'build' -o -name 'dist' -o -name 'artifacts' -o -name '*.egg-info' \) -exec rm -rf {} +
 
+printf '%s' "$VERSION" > "$STAGE_DIR/.packwrx-version"
+
 cat > "$BIN_STAGE/packwrx" << 'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PACKWRX_HOME="$(cd "$SCRIPT_DIR/.." && pwd)"
 export PACKWRX_HOME
-VENV_PY="$PACKWRX_HOME/.venv/bin/python"
 
 if [[ -n "${PACKWRX_PYTHON:-}" && -x "${PACKWRX_PYTHON}" ]]; then
   exec "${PACKWRX_PYTHON}" -m packwrx "$@"
 fi
 
+if touch "$PACKWRX_HOME/.write-test" 2>/dev/null; then
+  rm -f "$PACKWRX_HOME/.write-test"
+  VENV_DIR="$PACKWRX_HOME/.venv"
+else
+  VENV_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/packwrx/venv"
+fi
+VENV_PY="$VENV_DIR/bin/python"
+
+NEEDS_VENV=0
 if [[ ! -x "$VENV_PY" ]]; then
-  echo "Initializing PackWrx environment at $PACKWRX_HOME/.venv..."
-  python3 -m venv "$PACKWRX_HOME/.venv"
+  NEEDS_VENV=1
+elif [[ -f "$PACKWRX_HOME/.packwrx-version" ]] && ! cmp -s "$PACKWRX_HOME/.packwrx-version" "$VENV_DIR/.packwrx-version" 2>/dev/null; then
+  NEEDS_VENV=1
+fi
+
+if [[ "$NEEDS_VENV" == "1" ]]; then
+  echo "Initializing PackWrx environment at $VENV_DIR..."
+  mkdir -p "$(dirname "$VENV_DIR")"
+  python3 -m venv "$VENV_DIR"
   "$VENV_PY" -m pip install --upgrade pip
-  "$VENV_PY" -m pip install "$PACKWRX_HOME/package"
+  "$VENV_PY" -m pip install --upgrade "$PACKWRX_HOME/package"
+  if [[ -f "$PACKWRX_HOME/.packwrx-version" ]]; then
+    cp "$PACKWRX_HOME/.packwrx-version" "$VENV_DIR/.packwrx-version"
+  fi
 fi
 
 exec "$VENV_PY" -m packwrx "$@"
 EOF
 chmod 0755 "$BIN_STAGE/packwrx"
 
-TARBALL="$OUT_DIR/PackWrx-${VERSION}-${RUNTIME}.tar.gz"
-rm -f "$TARBALL"
-tar -C "$STAGE_DIR" -czf "$TARBALL" .
-echo "Created Linux tarball: $TARBALL"
-
-PACKWRX_CMD="packwrx"
+PACKWRX_CMD=(packwrx)
 if [[ -n "${PACKWRX_PYTHON:-}" && -x "${PACKWRX_PYTHON}" ]]; then
-  PACKWRX_CMD="${PACKWRX_PYTHON} -m packwrx"
+  PACKWRX_CMD=("${PACKWRX_PYTHON}" -m packwrx)
 elif [[ -x "$REPO_ROOT/.venv/bin/python" ]]; then
-  PACKWRX_CMD="$REPO_ROOT/.venv/bin/python -m packwrx"
+  PACKWRX_CMD=("$REPO_ROOT/.venv/bin/python" -m packwrx)
 elif ! command -v packwrx >/dev/null 2>&1; then
-  PACKWRX_CMD="python3 -m packwrx"
+  PACKWRX_CMD=(python3 -m packwrx)
 fi
 
+PAYLOAD_NAME="packwrx-${VERSION}-${RUNTIME}.7z"
+PAYLOAD_PATH="$OUT_DIR/$PAYLOAD_NAME"
+rm -f "$PAYLOAD_PATH"
+echo "Creating internal .7z payload ($PAYLOAD_NAME)..."
+"${PACKWRX_CMD[@]}" archive "$STAGE_DIR" "$PAYLOAD_PATH" --format 7z
+
 RUN_NAME="packwrx-installer-${VERSION}-${RUNTIME}.run"
-echo "Building PackWrx modern Linux self-installer ($RUN_NAME)..."
-$PACKWRX_CMD build "$REPO_ROOT/installer/packwrx.packwrx.json" \
+echo "Building PackWrx modern Linux Offline Installer ($RUN_NAME)..."
+"${PACKWRX_CMD[@]}" build "$REPO_ROOT/installer/packwrx.packwrx.json" \
   --version "$VERSION" \
-  --source-dir "$STAGE_DIR" \
+  --archive "$PAYLOAD_PATH" \
   --output-dir "$OUT_DIR" \
   --output-name "$RUN_NAME" \
   --platform linux
-
 chmod 0755 "$OUT_DIR/$RUN_NAME"
-(cd "$OUT_DIR" && sha256sum "$RUN_NAME" "$(basename "$TARBALL")" > SHA256SUMS-linux.txt)
-ls -lh "$OUT_DIR/$RUN_NAME" "$TARBALL"
+
+ONLINE_RUN_NAME="packwrx-online-installer-${VERSION}-${RUNTIME}.run"
+echo "Building PackWrx modern Linux Online Installer ($ONLINE_RUN_NAME)..."
+"${PACKWRX_CMD[@]}" build "$REPO_ROOT/installer/packwrx.packwrx.json" \
+  --version "$VERSION" \
+  --online \
+  --output-dir "$OUT_DIR" \
+  --output-name "$ONLINE_RUN_NAME" \
+  --platform linux
+chmod 0755 "$OUT_DIR/$ONLINE_RUN_NAME"
+
+(cd "$OUT_DIR" && sha256sum "$RUN_NAME" "$ONLINE_RUN_NAME" "$PAYLOAD_NAME" > SHA256SUMS-linux.txt)
+ls -lh "$OUT_DIR/$RUN_NAME" "$OUT_DIR/$ONLINE_RUN_NAME" "$PAYLOAD_PATH"

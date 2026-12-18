@@ -1,30 +1,188 @@
-"""Core installation and uninstallation engines for PackWrx."""
+"""Core installation and uninstallation engines for PackWrx (hardened, atomic, scope & online aware)."""
 
 from __future__ import annotations
 
+import base64
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 from packwrx import __version__
 from packwrx.engine.archive import extract_archive, verify_sha256
 from packwrx.engine.dependencies import DependencyStatus, evaluate_dependencies
+from packwrx.engine.existing import (
+    ExistingInstallation,
+    detect_existing_installations,
+    remove_linux_install_index,
+    write_linux_install_index,
+)
 from packwrx.engine.hooks import InstallContext, load_hooks
 from packwrx.engine.os_integration import (
-    add_windows_user_path,
+    add_windows_path,
     cleanup_legacy_inno_files,
     close_running_processes,
     create_windows_shortcut,
-    default_install_dir,
     install_linux_desktop_integration,
     register_windows_uninstall,
-    remove_windows_user_path,
+    remove_linux_path_integration,
+    remove_windows_path,
+    slugify,
     unregister_windows_uninstall,
 )
 from packwrx.engine.receipt import RECEIPT_FILENAME, InstallReceipt
+from packwrx.engine.remote import (
+    RemoteReleaseManifest,
+    RuntimeCredentials,
+    create_remote_client,
+    select_asset,
+)
+from packwrx.engine.scheduler import register_update_scheduler, unregister_update_scheduler
+from packwrx.engine.security import (
+    acquire_install_lock,
+    redact_secrets,
+    safe_subpath,
+    seal_secret_payload,
+    unseal_bundle_credentials,
+    validate_safe_install_dir,
+)
 from packwrx.schema.manifest import PackWrxManifest
+
+
+def _move_with_retry(src: Path, dst: Path, attempts: int = 5) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    for idx in range(attempts):
+        try:
+            if dst.is_symlink():
+                dst.unlink()
+            shutil.move(str(src), str(dst))
+            return
+        except PermissionError:
+            if idx + 1 >= attempts:
+                raise
+            time.sleep(0.2)
+
+
+def _build_windows_self_delete_ps(
+    target_file: Path | str,
+    install_dir: Path | str,
+    remove_empty_dir: bool = True,
+) -> str:
+    """Build a PowerShell retry script that deletes a running Windows exe/ps1 and optionally its empty dir."""
+    exe_lit = str(target_file).replace("'", "''")
+    dir_lit = str(install_dir).replace("'", "''")
+    dir_cleanup = (
+        f"; for ($j = 0; $j -lt 10; $j++) {{ "
+        f"if (-not (Test-Path -LiteralPath '{dir_lit}')) {{ break }}; "
+        f"$rem = Get-ChildItem -LiteralPath '{dir_lit}' -Force -ErrorAction SilentlyContinue; "
+        f"if (-not $rem) {{ Remove-Item -LiteralPath '{dir_lit}' -Force -ErrorAction SilentlyContinue }}; "
+        f"if (-not (Test-Path -LiteralPath '{dir_lit}')) {{ break }}; "
+        "Start-Sleep -Milliseconds 300 }"
+        if remove_empty_dir
+        else ""
+    )
+    return (
+        f"$exe = '{exe_lit}'; "
+        "for ($i = 0; $i -lt 40; $i++) { "
+        "Start-Sleep -Milliseconds 500; "
+        "Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue; "
+        "if (-not (Test-Path -LiteralPath $exe)) { break } "
+        "}"
+        f"{dir_cleanup}"
+    )
+
+
+def _spawn_windows_detached_delete(target_file: Path, working_dir: Path) -> None:
+    if os.name != "nt":
+        return
+    ps_script = _build_windows_self_delete_ps(target_file, working_dir, remove_empty_dir=False)
+    b64 = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+    ps_exe = shutil.which("powershell") or "powershell.exe"
+    cwd = working_dir if working_dir.is_dir() else Path(tempfile.gettempdir())
+    subprocess.Popen(
+        [ps_exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", b64],
+        cwd=str(cwd),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
+    )
+
+
+def _cleanup_receipt_artifacts(
+    target_dir: Path,
+    receipt: InstallReceipt | None,
+    fallback_app_id: str,
+    scope: str,
+    platform_name: str,
+    log_cb=None,
+) -> None:
+    """Unregister OS integrations and remove tracked receipt files under target_dir."""
+    if receipt is None:
+        return
+    app_id = receipt.appId or fallback_app_id
+    unregister_update_scheduler(
+        app_id,
+        task_name=receipt.updateTaskName,
+        scheduler_files=receipt.updateSchedulerFiles,
+        scope=scope,
+        platform_name=platform_name,
+        log_cb=log_cb,
+    )
+    for sc in receipt.shortcuts:
+        p = Path(sc)
+        if p.is_file():
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        if p.parent.is_dir() and not any(p.parent.iterdir()):
+            try:
+                p.parent.rmdir()
+            except OSError:
+                pass
+    for sym in receipt.symlinks:
+        p = Path(sym)
+        if p.is_symlink() or p.is_file():
+            try:
+                p.unlink()
+            except OSError:
+                pass
+    if receipt.pathEntries and platform_name == "windows":
+        remove_windows_path(receipt.pathEntries, scope=scope)
+    if platform_name == "linux":
+        remove_linux_path_integration(app_id, receipt.linuxProfileFiles, scope=scope)
+        remove_linux_install_index(app_id, scope=scope)
+    if receipt.uninstallRegistryKey and platform_name == "windows":
+        unregister_windows_uninstall(receipt.uninstallRegistryKey)
+    for f_str in (receipt.desktopFile, receipt.iconFile):
+        if f_str:
+            fp = Path(f_str)
+            if fp.is_file():
+                try:
+                    fp.unlink()
+                except OSError:
+                    pass
+
+    current_exe = Path(sys.executable).resolve() if getattr(sys, "frozen", False) else None
+    for rel in receipt.files:
+        try:
+            fp = safe_subpath(target_dir, rel)
+        except ValueError:
+            continue
+        if fp.is_file() or fp.is_symlink():
+            if os.name == "nt" and current_exe and fp.resolve() == current_exe:
+                continue
+            try:
+                fp.unlink()
+            except OSError:
+                pass
 
 
 class InstallEngine:
@@ -58,143 +216,65 @@ class InstallEngine:
             )
         return statuses
 
-    def run_install(self, ctx: InstallContext, launch_after: bool = False) -> InstallReceipt:
-        install_dir = ctx.install_dir
-        install_dir.mkdir(parents=True, exist_ok=True)
-        ctx.log(f"Installing {self.manifest.app.effective_display_name} v{self.manifest.app.version} to {install_dir}")
-        ctx.set_progress(5, "Checking running processes...")
+    def _load_bundle_credentials(self) -> RuntimeCredentials:
+        seal_file = self.bundle_dir / "credentials.seal"
+        if seal_file.is_file():
+            data = unseal_bundle_credentials(seal_file.read_bytes(), self.manifest.app.id)
+            return RuntimeCredentials.from_dict(data)
+        return RuntimeCredentials()
 
-        close_running_processes(
-            self.manifest.payload.close_processes,
-            install_dir=install_dir,
-            log_cb=ctx.log,
-        )
+    def _merge_credentials(self, ctx: InstallContext) -> RuntimeCredentials:
+        bundled = self._load_bundle_credentials()
+        base = bundled.merge(self.manifest.online.auth)
+        if isinstance(ctx.remote_credentials, RuntimeCredentials):
+            return ctx.remote_credentials.merge(base)
+        return base
 
-        if self.manifest.install.cleanup_legacy_inno:
-            cleanup_legacy_inno_files(install_dir, log_cb=ctx.log)
-
-        ctx.set_progress(12, "Running pre-install hooks...")
-        self.hooks.before_install(ctx)
-
-        payload_archive = self._resolve_payload_archive()
-        if self.manifest.payload.sha256:
-            ctx.set_progress(16, "Verifying payload SHA-256 checksum...")
-            verify_sha256(payload_archive, self.manifest.payload.sha256)
-
-        ctx.set_progress(20, "Extracting application files...")
-
-        def on_extract_progress(idx: int, total: int, current_file: str) -> None:
-            pct = 20 + int((idx / max(1, total)) * 55)
-            ctx.set_progress(pct, f"Extracting {current_file}")
-
-        installed_files = extract_archive(payload_archive, install_dir, progress_cb=on_extract_progress)
-
-        for comp in self.manifest.packages:
-            if not comp.required and comp.id not in ctx.selected_components:
-                continue
-            if comp.archive_path:
-                comp_arch = self._resolve_bundle_file(comp.archive_path)
-                if comp_arch and comp_arch.is_file():
-                    ctx.log(f"Installing component: {comp.name}")
-                    installed_files.extend(extract_archive(comp_arch, install_dir, subpath=comp.subpath))
-
-        ctx.installed_files = installed_files
-        ctx.set_progress(78, "Running post-extract hooks...")
-        self.hooks.after_extract(ctx)
-
-        # Install bundled uninstaller if present in bundle
-        uninstaller_path = self._install_uninstaller(install_dir, installed_files, ctx)
-
-        # OS Integration (shortcuts, PATH, Registry or .desktop)
-        ctx.set_progress(86, "Configuring shortcuts and system integration...")
-        shortcuts: list[str] = []
-        symlinks: list[str] = []
-        path_entries: list[str] = []
-        reg_key = ""
-        desktop_file = ""
-        icon_file = ""
-
-        main_rel = self.manifest.payload.executable_for_platform(ctx.platform)
-        main_exe = install_dir / main_rel
-        bundled_icon = self._resolve_bundled_asset(self.manifest.branding.icon)
-
-        if ctx.platform == "windows":
-            shortcuts, path_entries, reg_key = self._configure_windows(
-                install_dir=install_dir,
-                main_exe=main_exe,
-                uninstaller_path=uninstaller_path,
-                bundled_icon=bundled_icon,
-                installed_files=installed_files,
-                ctx=ctx,
-            )
-        else:
-            symlinks, path_entries, desktop_file, icon_file = install_linux_desktop_integration(
-                manifest=self.manifest,
-                install_dir=install_dir,
-                icon_source=bundled_icon,
-                add_to_path=ctx.add_to_path,
-                log_cb=ctx.log,
-            )
-
-        # Write install receipt so app updater & uninstaller know exact state
-        ctx.set_progress(93, "Writing installation receipt...")
-        receipt = InstallReceipt(
-            schemaVersion=1,
-            installer="packwrx",
-            packwrxVersion=__version__,
-            appId=self.manifest.app.id,
-            appName=self.manifest.app.effective_display_name,
-            version=self.manifest.app.version,
-            platform=ctx.platform,
-            installDir=str(install_dir),
-            mainExecutable=main_rel,
-            uninstallerPath=str(uninstaller_path) if uninstaller_path else "",
-            files=sorted(set(installed_files)),
-            shortcuts=shortcuts,
-            symlinks=symlinks,
-            pathEntries=path_entries,
-            uninstallRegistryKey=reg_key,
-            desktopFile=desktop_file,
-            iconFile=icon_file,
-        )
-        receipt.save(install_dir)
-
-        ctx.set_progress(96, "Running post-install hooks...")
-        self.hooks.after_install(ctx)
-
-        ctx.set_progress(100, "Installation complete.")
-        ctx.log("Installation completed successfully.")
-
-        should_launch = launch_after or (ctx.is_autoupdate and self.manifest.install.autoupdate_relaunch)
-        if should_launch and main_exe.is_file():
-            self.launch_installed_app(main_exe, self.manifest.install.launch_after_install.args, ctx)
-
-        return receipt
-
-    def _resolve_payload_archive(self) -> Path:
+    def _has_bundled_payload(self) -> bool:
+        if self.manifest.payload.archive_path:
+            p = self._resolve_bundle_file(self.manifest.payload.archive_path)
+            if p and p.is_file():
+                return True
         bundled_dir = self.bundle_dir / "payload"
         if bundled_dir.is_dir():
             for ext in ("*.7z", "*.zip", "*.tar.gz"):
-                matches = list(bundled_dir.glob(ext))
-                if matches:
-                    return matches[0]
+                if list(bundled_dir.glob(ext)):
+                    return True
+        return False
+
+    def _resolve_payload_archive(self) -> Path:
         if self.manifest.payload.archive_path:
             p = self._resolve_bundle_file(self.manifest.payload.archive_path)
             if p and p.is_file():
                 return p
+        bundled_dir = self.bundle_dir / "payload"
+        if bundled_dir.is_dir():
+            for ext in ("*.7z", "*.zip", "*.tar.gz"):
+                matches = sorted(bundled_dir.glob(ext))
+                if matches:
+                    return matches[0]
         raise FileNotFoundError(f"Could not locate payload archive inside {self.bundle_dir}")
 
     def _resolve_bundle_file(self, rel_or_abs: str) -> Path | None:
         p = Path(rel_or_abs)
-        if p.is_file():
-            return p
-        for cand in (
+        bundle_resolved = self.bundle_dir.resolve()
+        bundle_candidates = [
             self.bundle_dir / rel_or_abs,
             self.bundle_dir / "payload" / p.name,
             self.bundle_dir / "assets" / p.name,
-        ):
-            if cand.is_file():
-                return cand
+        ]
+        for cand in bundle_candidates:
+            try:
+                resolved_cand = cand.resolve()
+            except OSError:
+                continue
+            if resolved_cand != bundle_resolved and bundle_resolved not in resolved_cand.parents:
+                continue
+            if resolved_cand.is_file():
+                return resolved_cand
+
+        if not getattr(sys, "frozen", False) and p.is_file():
+            return p
         return None
 
     def _resolve_bundled_asset(self, rel_or_abs: str | None) -> Path | None:
@@ -202,174 +282,926 @@ class InstallEngine:
             return None
         return self._resolve_bundle_file(rel_or_abs)
 
-    def _install_uninstaller(
+    def _backup_and_remove_existing(
         self,
+        existing: ExistingInstallation,
+        install_dir: Path,
+        rollback_root: Path,
+        idx: int,
+        ctx: InstallContext,
+    ) -> Path:
+        """Back up an existing installation to rollback_root and cleanly remove old packages."""
+        backup_dir = rollback_root / f"existing_{idx}"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        src_dir = existing.install_dir
+        receipt = existing.receipt
+
+        ctx.log(
+            f"Removing previous {existing.app_name} (v{existing.installed_version}) from {src_dir}..."
+        )
+
+        # Back up tracked files or full directory snapshot
+        if receipt and receipt.files:
+            for rel in receipt.files:
+                try:
+                    fp = safe_subpath(src_dir, rel)
+                except ValueError:
+                    continue
+                if fp.is_file() and not fp.is_symlink():
+                    dst = backup_dir / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(fp, dst)
+        elif src_dir.is_dir():
+            for item in src_dir.rglob("*"):
+                if item.is_file() and not item.is_symlink():
+                    rel = item.relative_to(src_dir)
+                    if rel.parts and rel.parts[0] in (".packwrx",):
+                        continue
+                    dst = backup_dir / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(item, dst)
+
+        mp = src_dir / RECEIPT_FILENAME
+        if mp.is_file():
+            shutil.copy2(mp, backup_dir / RECEIPT_FILENAME)
+        meta_folder = src_dir / ".packwrx"
+        if meta_folder.is_dir():
+            shutil.copytree(meta_folder, backup_dir / ".packwrx", dirs_exist_ok=True)
+
+        # Unregister previous scheduler & OS integrations and remove tracked files
+        old_scope = existing.scope if existing.scope in ("user", "machine") else ctx.scope
+        if receipt:
+            _cleanup_receipt_artifacts(
+                src_dir,
+                receipt,
+                fallback_app_id=self.manifest.app.id,
+                scope=old_scope,
+                platform_name=ctx.platform,
+                log_cb=ctx.log,
+            )
+        else:
+            # No receipt (e.g., legacy install): clear legacy Inno files and executable artifacts in src_dir
+            cleanup_legacy_inno_files(src_dir, log_cb=ctx.log)
+
+        if src_dir.resolve() != install_dir.resolve():
+            (src_dir / RECEIPT_FILENAME).unlink(missing_ok=True)
+            old_meta = src_dir / ".packwrx"
+            if old_meta.is_dir():
+                shutil.rmtree(old_meta, ignore_errors=True)
+
+        if src_dir.is_dir():
+            for sub in sorted(src_dir.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+                if sub.is_dir() and not any(sub.iterdir()):
+                    try:
+                        sub.rmdir()
+                    except OSError:
+                        pass
+            if src_dir.resolve() != install_dir.resolve() and not any(src_dir.iterdir()):
+                try:
+                    src_dir.rmdir()
+                except OSError:
+                    pass
+
+        return backup_dir
+
+    def _restore_backups(
+        self,
+        backups: list[tuple[ExistingInstallation, Path]],
+        install_dir: Path,
+        new_files: list[str],
+    ) -> None:
+        """Best-effort rollback restoring previous files if installation fails mid-flight."""
+        for rel in new_files:
+            try:
+                fp = safe_subpath(install_dir, rel)
+                if fp.is_file() or fp.is_symlink():
+                    fp.unlink()
+            except Exception:
+                pass
+        (install_dir / RECEIPT_FILENAME).unlink(missing_ok=True)
+        shutil.rmtree(install_dir / ".packwrx", ignore_errors=True)
+
+        current_exe = Path(sys.executable).resolve() if getattr(sys, "frozen", False) else None
+        for existing, bdir in backups:
+            if not bdir.is_dir():
+                continue
+            target = existing.install_dir
+            target.mkdir(parents=True, exist_ok=True)
+            for item in bdir.rglob("*"):
+                if item.is_file():
+                    rel = item.relative_to(bdir)
+                    dst = target / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    if os.name == "nt" and current_exe and dst.exists() and dst.resolve() == current_exe:
+                        continue
+                    try:
+                        shutil.copy2(item, dst)
+                    except OSError:
+                        pass
+
+    def run_install(
+        self,
+        ctx: InstallContext,
+        launch_after: bool | None = None,
+        lock_held: bool = False,
+    ) -> InstallReceipt:
+        effective_scope = ctx.scope if ctx.scope in ("user", "machine") else self.manifest.install.scope
+        install_dir = validate_safe_install_dir(ctx.install_dir, ctx.platform)
+        ctx.install_dir = install_dir
+        ctx.scope = effective_scope
+
+        if lock_held:
+            res = self._run_install_locked(ctx, install_dir, effective_scope, launch_after=launch_after)
+        else:
+            with acquire_install_lock(self.manifest.app.id, scope=effective_scope):
+                res = self._run_install_locked(ctx, install_dir, effective_scope, launch_after=launch_after)
+
+        if isinstance(res, InstallReceipt):
+            return res
+
+        # Delegated installer runs OUTSIDE the parent install lock to avoid self-deadlock
+        delegated_cmd, temp_dl_dir, eff_manifest = res
+        try:
+            ctx.set_progress(55, "Running verified remote setup package...")
+            proc = subprocess.run(delegated_cmd, check=False)
+            if proc.returncode != 0:
+                raise RuntimeError(f"Remote setup package exited with code {proc.returncode}.")
+            rec = InstallReceipt.load(install_dir)
+            if rec is not None:
+                return rec
+            return InstallReceipt(
+                appId=eff_manifest.app.id,
+                appName=eff_manifest.app.effective_display_name,
+                version=eff_manifest.app.version,
+                platform=ctx.platform,
+                scope=effective_scope,
+                installMode="online",
+                installDir=str(install_dir),
+            )
+        finally:
+            shutil.rmtree(temp_dl_dir, ignore_errors=True)
+
+    def _run_install_locked(
+        self,
+        ctx: InstallContext,
+        install_dir: Path,
+        effective_scope: str,
+        launch_after: bool | None,
+    ) -> InstallReceipt | tuple[list[str], Path, PackWrxManifest]:
+        # 1. Detect existing installations
+        existing_list: list[ExistingInstallation] = []
+        if self.manifest.install.detect_existing_install:
+            existing_list = detect_existing_installations(
+                self.manifest,
+                target_dir=install_dir,
+                platform_name=ctx.platform,
+            )
+            ctx.existing_installations = existing_list
+
+        if existing_list:
+            policy = self.manifest.install.replace_existing_policy
+            if policy == "abort":
+                first = existing_list[0]
+                raise RuntimeError(
+                    f"Existing installation detected at {first.install_dir} (v{first.installed_version}) "
+                    "and manifest policy is set to 'abort'."
+                )
+            if (
+                policy == "prompt"
+                and not ctx.replace_existing_confirmed
+                and not ctx.is_silent
+                and not ctx.is_autoupdate
+            ):
+                raise RuntimeError(
+                    "Existing installation requires user confirmation to remove old packages and replace with the new version."
+                )
+
+        effective_manifest = self.manifest.model_copy(deep=True)
+        merged_creds = self._merge_credentials(ctx)
+        secrets_list = [*effective_manifest.online.auth.secret_values(), *merged_creds.secret_values()]
+
+        temp_dl_dir: Path | None = None
+        stage_dir: Path | None = None
+        rollback_root: Path | None = None
+        backups: list[tuple[ExistingInstallation, Path]] = []
+        extracted_into_target: list[str] = []
+
+        delegated_to_child = False
+        try:
+            # 2. Resolve or download payload + optional components BEFORE modifying existing files
+            payload_archive: Path | None = None
+            comp_archives: dict[str, tuple[Path, str | None, str | None]] = {}
+            install_mode = "offline"
+            pkg_versions: dict[str, str] = {}
+
+            if ctx.pre_downloaded_payload and ctx.pre_downloaded_payload.is_file():
+                payload_archive = ctx.pre_downloaded_payload
+                if effective_manifest.payload.sha256:
+                    verify_sha256(payload_archive, effective_manifest.payload.sha256)
+                install_mode = "online" if effective_manifest.online.enabled else "offline"
+                for comp_id, comp_tuple in ctx.pre_downloaded_components.items():
+                    c_path, c_sub, c_sha, c_ver = comp_tuple
+                    if c_path.is_file():
+                        comp_archives[comp_id] = (c_path, c_sub, c_sha)
+                        pkg_versions[comp_id] = c_ver
+            elif (
+                effective_manifest.online.enabled
+                and self._has_bundled_payload()
+                and effective_manifest.online.fallback_to_bundled_payload
+                and not effective_manifest.online.prefer_online_over_bundled
+            ):
+                payload_archive = self._resolve_payload_archive()
+                install_mode = "offline-bundled"
+            elif effective_manifest.online.enabled:
+                install_mode = "online"
+                try:
+                    ctx.set_progress(6, "Connecting to online package source...")
+                    client = create_remote_client(effective_manifest.online, merged_creds)
+                    remote_rel: RemoteReleaseManifest = client.fetch_manifest(ctx.platform)
+                    effective_manifest.app.version = remote_rel.version
+                    selected_asset = select_asset(remote_rel, effective_manifest.online.asset_preference)
+                    if selected_asset is None:
+                        raise FileNotFoundError(
+                            f"Online manifest v{remote_rel.version} has no downloadable package for '{ctx.platform}'."
+                        )
+
+                    temp_dl_dir = Path(tempfile.mkdtemp(prefix="packwrx-dl-"))
+                    if os.name != "nt":
+                        os.chmod(temp_dl_dir, 0o700)
+
+                    def _on_dl(rec: int, tot: int, fname: str) -> None:
+                        if tot > 0:
+                            pct = 8 + int((rec / tot) * 20)
+                            ctx.set_progress(pct, f"Downloading {fname}...")
+
+                    ctx.set_progress(8, f"Downloading {selected_asset.file_name}...")
+                    downloaded_main = client.download_file(
+                        location=selected_asset.location,
+                        dest_dir=temp_dl_dir,
+                        file_name=selected_asset.file_name,
+                        expected_sha256=selected_asset.sha256,
+                        expected_size=selected_asset.size_bytes,
+                        progress_cb=_on_dl,
+                    )
+
+                    # If remote manifest served a standalone .exe/.run installer binary, delegate outside lock
+                    if selected_asset.kind == "installer" or downloaded_main.name.lower().endswith((".exe", ".run")):
+                        if os.name != "nt":
+                            os.chmod(downloaded_main, 0o755)
+                        close_targets = list(effective_manifest.payload.close_processes)
+                        close_running_processes(close_targets, install_dir=install_dir, log_cb=ctx.log)
+                        for ex in existing_list:
+                            close_running_processes(close_targets, install_dir=ex.install_dir, log_cb=ctx.log)
+
+                        delegated_cmd = [
+                            str(downloaded_main),
+                            "--silent",
+                            "--close-apps",
+                            "--replace-existing",
+                            "--dir",
+                            str(install_dir),
+                            "--scope",
+                            effective_scope,
+                        ]
+                        if ctx.is_autoupdate:
+                            delegated_cmd.append("--autoupdate")
+                        will_launch = (
+                            launch_after
+                            if launch_after is not None
+                            else bool(ctx.is_autoupdate and effective_manifest.install.autoupdate_relaunch)
+                        )
+                        if not will_launch:
+                            delegated_cmd.append("--no-launch")
+                        if ctx.add_to_path:
+                            delegated_cmd.append("--add-to-path")
+                        else:
+                            delegated_cmd.append("--no-add-to-path")
+                        if ctx.create_desktop_shortcut:
+                            delegated_cmd.append("--desktop-shortcut")
+                        else:
+                            delegated_cmd.append("--no-desktop-shortcut")
+                        if not ctx.enable_auto_update:
+                            delegated_cmd.append("--no-auto-update")
+
+                        delegated_to_child = True
+                        return (delegated_cmd, temp_dl_dir, effective_manifest)
+
+                    payload_archive = downloaded_main
+
+                    # Download selected component archives if defined in online manifest or component remote_path
+                    for comp in effective_manifest.packages:
+                        if not comp.required and comp.id not in ctx.selected_components:
+                            continue
+                        rem_pkg = remote_rel.packages.get(comp.id)
+                        if rem_pkg is not None:
+                            comp_dl = client.download_file(
+                                location=rem_pkg.asset.location,
+                                dest_dir=temp_dl_dir,
+                                file_name=rem_pkg.asset.file_name,
+                                expected_sha256=rem_pkg.asset.sha256,
+                                expected_size=rem_pkg.asset.size_bytes,
+                            )
+                            comp_archives[comp.id] = (comp_dl, comp.subpath, rem_pkg.asset.sha256)
+                            pkg_versions[comp.id] = rem_pkg.version
+                        elif comp.remote_path:
+                            comp_dl = client.download_file(
+                                location=comp.remote_path,
+                                dest_dir=temp_dl_dir,
+                                file_name=Path(comp.remote_path).name,
+                                expected_sha256=comp.sha256 or "",
+                            )
+                            comp_archives[comp.id] = (comp_dl, comp.subpath, comp.sha256)
+                            pkg_versions[comp.id] = comp.version or effective_manifest.app.version
+                except Exception as exc:
+                    safe_err = redact_secrets(str(exc), secrets_list)
+                    if effective_manifest.online.fallback_to_bundled_payload and self._has_bundled_payload():
+                        ctx.log(f"Online source unavailable ({safe_err}); using bundled payload fallback.")
+                        install_mode = "offline-fallback"
+                        payload_archive = self._resolve_payload_archive()
+                    else:
+                        raise RuntimeError(f"Online package fetch failed: {safe_err}") from exc
+            else:
+                payload_archive = self._resolve_payload_archive()
+
+            if payload_archive is None or not payload_archive.is_file():
+                raise FileNotFoundError("No payload archive available for installation.")
+
+            if effective_manifest.payload.sha256 and install_mode != "online":
+                ctx.set_progress(16, "Verifying payload SHA-256 checksum...")
+                verify_sha256(payload_archive, effective_manifest.payload.sha256)
+
+            # Resolve bundled optional component archives if not downloaded online
+            for comp in effective_manifest.packages:
+                if not comp.required and comp.id not in ctx.selected_components:
+                    continue
+                if comp.id in comp_archives:
+                    continue
+                if comp.archive_path:
+                    comp_arch = self._resolve_bundle_file(comp.archive_path)
+                    if comp_arch and comp_arch.is_file():
+                        if comp.sha256:
+                            verify_sha256(comp_arch, comp.sha256)
+                        comp_archives[comp.id] = (comp_arch, comp.subpath, comp.sha256)
+                        pkg_versions[comp.id] = comp.version or effective_manifest.app.version
+
+            # 3. Extract into isolated staging directory before touching install_dir
+            install_dir.parent.mkdir(parents=True, exist_ok=True)
+            stage_dir = Path(
+                tempfile.mkdtemp(dir=str(install_dir.parent), prefix=f".packwrx-stage-{slugify(effective_manifest.app.name)}-")
+            )
+            rollback_root = Path(
+                tempfile.mkdtemp(dir=str(install_dir.parent), prefix=f".packwrx-bak-{slugify(effective_manifest.app.name)}-")
+            )
+
+            ctx.set_progress(32, "Extracting application files into staging area...")
+
+            def on_extract_progress(idx: int, total: int, current_file: str) -> None:
+                pct = 32 + int((idx / max(1, total)) * 36)
+                ctx.set_progress(pct, f"Extracting {current_file}")
+
+            machine_scope = effective_scope == "machine"
+            staged_files = extract_archive(
+                payload_archive,
+                stage_dir,
+                progress_cb=on_extract_progress,
+                machine_scope=machine_scope,
+            )
+
+            for comp in effective_manifest.packages:
+                if comp.id in comp_archives:
+                    comp_arch, comp_subpath, _ = comp_archives[comp.id]
+                    ctx.log(f"Staging component: {comp.name}")
+                    staged_files.extend(
+                        extract_archive(
+                            comp_arch,
+                            stage_dir,
+                            subpath=comp_subpath,
+                            machine_scope=machine_scope,
+                        )
+                    )
+
+            # 4. Close running processes across target and existing installations
+            ctx.log(
+                f"Installing {effective_manifest.app.effective_display_name} v{effective_manifest.app.version} ({effective_scope}) to {install_dir}"
+            )
+            ctx.set_progress(70, "Checking running processes...")
+            close_running_processes(effective_manifest.payload.close_processes, install_dir=install_dir, log_cb=ctx.log)
+            for ex in existing_list:
+                if ex.install_dir.resolve() != install_dir.resolve():
+                    close_running_processes(
+                        effective_manifest.payload.close_processes,
+                        install_dir=ex.install_dir,
+                        log_cb=ctx.log,
+                    )
+
+            # 5. Atomic backup & clean removal of old packages + rollback protection
+            install_dir.mkdir(parents=True, exist_ok=True)
+            if existing_list:
+                ctx.set_progress(73, "Backing up and removing previous installation...")
+                for idx, ex in enumerate(existing_list):
+                    bdir = self._backup_and_remove_existing(ex, install_dir, rollback_root, idx, ctx)
+                    backups.append((ex, bdir))
+
+            if effective_manifest.install.cleanup_legacy_inno:
+                cleanup_legacy_inno_files(install_dir, log_cb=ctx.log)
+
+            ctx.set_progress(76, "Running pre-install hooks...")
+            self.hooks.before_install(ctx)
+
+            # Move staged files into target install_dir
+            ctx.set_progress(80, "Deploying application files...")
+            for rel in sorted(set(staged_files)):
+                src_file = safe_subpath(stage_dir, rel)
+                dst_file = safe_subpath(install_dir, rel)
+                if src_file.is_file():
+                    _move_with_retry(src_file, dst_file)
+                    extracted_into_target.append(rel)
+
+            ctx.installed_files = list(extracted_into_target)
+            ctx.set_progress(83, "Running post-extract hooks...")
+            self.hooks.after_extract(ctx)
+
+            # 6. Install metadata, sealed credentials, uninstaller & updater binary
+            uninstaller_path, updater_path = self._install_uninstaller_and_updater(
+                effective_manifest=effective_manifest,
+                install_dir=install_dir,
+                installed_files=extracted_into_target,
+                merged_creds=merged_creds,
+                ctx=ctx,
+            )
+
+            # 7. OS Integration (user or machine scope)
+            ctx.set_progress(88, "Configuring shortcuts and system integration...")
+            shortcuts: list[str] = []
+            symlinks: list[str] = []
+            path_entries: list[str] = []
+            linux_profile_files: list[str] = []
+            reg_key = ""
+            desktop_file = ""
+            icon_file = ""
+
+            main_rel = effective_manifest.payload.executable_for_platform(ctx.platform)
+            main_exe = install_dir / main_rel
+            bundled_icon = self._resolve_bundled_asset(effective_manifest.branding.icon)
+
+            if ctx.platform == "windows":
+                shortcuts, path_entries, reg_key = self._configure_windows(
+                    manifest=effective_manifest,
+                    install_dir=install_dir,
+                    main_exe=main_exe,
+                    uninstaller_path=uninstaller_path,
+                    updater_path=updater_path,
+                    bundled_icon=bundled_icon,
+                    installed_files=extracted_into_target,
+                    ctx=ctx,
+                )
+            else:
+                symlinks, path_entries, desktop_file, icon_file = install_linux_desktop_integration(
+                    manifest=effective_manifest,
+                    install_dir=install_dir,
+                    icon_source=bundled_icon,
+                    add_to_path=ctx.add_to_path,
+                    log_cb=ctx.log,
+                    scope=effective_scope,
+                )
+                linux_profile_files = [
+                    pe for pe in path_entries if pe.endswith(".sh") and "profile.d" in pe
+                ]
+
+            # 8. Register periodic update scheduler when online auto-update is enabled
+            update_task_name = ""
+            update_sched_files: list[str] = []
+            auto_upd_active = bool(
+                effective_manifest.online.enabled
+                and effective_manifest.online.auto_update.enabled
+                and ctx.enable_auto_update
+                and updater_path is not None
+            )
+            if auto_upd_active and updater_path is not None:
+                ctx.set_progress(92, "Registering periodic update check schedule...")
+                update_task_name, update_sched_files = register_update_scheduler(
+                    manifest=effective_manifest,
+                    install_dir=install_dir,
+                    updater_path=updater_path,
+                    scope=effective_scope,
+                    platform_name=ctx.platform,
+                    log_cb=ctx.log,
+                )
+
+            # 9. Write install receipt atomically
+            ctx.set_progress(95, "Writing installation receipt...")
+            selected_comp_ids = sorted(
+                {
+                    c.id
+                    for c in effective_manifest.packages
+                    if c.required or c.id in ctx.selected_components
+                }
+            )
+            receipt = InstallReceipt(
+                schemaVersion=1,
+                installer="packwrx",
+                packwrxVersion=__version__,
+                appId=effective_manifest.app.id,
+                appName=effective_manifest.app.effective_display_name,
+                version=effective_manifest.app.version,
+                platform=ctx.platform,
+                scope=effective_scope,
+                installMode=install_mode,
+                installDir=str(install_dir),
+                mainExecutable=main_rel,
+                uninstallerPath=str(uninstaller_path) if uninstaller_path else "",
+                updaterPath=str(updater_path) if updater_path else "",
+                updateTaskName=update_task_name,
+                updateSchedulerFiles=update_sched_files,
+                linuxProfileFiles=linux_profile_files,
+                autoUpdateEnabled=auto_upd_active,
+                onlineProvider=effective_manifest.online.provider if effective_manifest.online.enabled else "",
+                selectedComponents=selected_comp_ids,
+                packageVersions=pkg_versions,
+                files=sorted(set(extracted_into_target)),
+                shortcuts=shortcuts,
+                symlinks=symlinks,
+                pathEntries=path_entries,
+                uninstallRegistryKey=reg_key,
+                desktopFile=desktop_file,
+                iconFile=icon_file,
+            )
+            receipt.save(install_dir)
+            if ctx.platform == "linux":
+                write_linux_install_index(receipt)
+
+            ctx.set_progress(97, "Running post-install hooks...")
+            self.hooks.after_install(ctx)
+
+            ctx.set_progress(100, "Installation complete.")
+            ctx.log("Installation completed successfully.")
+
+            should_launch = (
+                launch_after
+                if launch_after is not None
+                else bool(ctx.is_autoupdate and effective_manifest.install.autoupdate_relaunch)
+            )
+            if should_launch and main_exe.is_file():
+                self.launch_installed_app(main_exe, effective_manifest.install.launch_after_install.args, ctx)
+
+            return receipt
+
+        except Exception:
+            if backups or extracted_into_target:
+                ctx.log("Installation failed — restoring previous installation state...")
+                self._restore_backups(backups, install_dir, extracted_into_target)
+            raise
+        finally:
+            if temp_dl_dir and not delegated_to_child:
+                shutil.rmtree(temp_dl_dir, ignore_errors=True)
+            if stage_dir:
+                shutil.rmtree(stage_dir, ignore_errors=True)
+            if rollback_root:
+                shutil.rmtree(rollback_root, ignore_errors=True)
+
+    def _copy_runtime_binary(self, src: Path, dst: Path) -> None:
+        if os.name == "nt":
+            try:
+                shutil.copy2(src, dst)
+            except PermissionError:
+                tmp_old = dst.with_name(f".old-{os.getpid()}-{dst.name}")
+                os.replace(dst, tmp_old)
+                shutil.copy2(src, dst)
+                _spawn_windows_detached_delete(tmp_old, tmp_old.parent)
+        else:
+            tmp_new = dst.with_name(f".new-{os.getpid()}-{dst.name}")
+            shutil.copy2(src, tmp_new)
+            os.chmod(tmp_new, 0o755)
+            os.replace(tmp_new, dst)
+
+    def _install_uninstaller_and_updater(
+        self,
+        effective_manifest: PackWrxManifest,
         install_dir: Path,
         installed_files: list[str],
+        merged_creds: RuntimeCredentials,
         ctx: InstallContext,
-    ) -> Path | None:
-        mode = self.manifest.uninstaller.mode
-        if mode == "none":
-            return None
+    ) -> tuple[Path | None, Path | None]:
+        mode = effective_manifest.uninstaller.mode
+        auto_upd_needed = bool(
+            effective_manifest.online.enabled and effective_manifest.online.auto_update.enabled
+        )
 
-        # Copy manifest + hooks + assets into hidden .packwrx metadata dir inside install_dir so GUI uninstaller works standalone
-        meta_dir = install_dir / ".packwrx"
-        meta_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(self.bundle_dir / "manifest.json", meta_dir / "manifest.json")
-        if (self.bundle_dir / "hooks").is_dir():
-            shutil.copytree(self.bundle_dir / "hooks", meta_dir / "hooks", dirs_exist_ok=True)
-        if (self.bundle_dir / "assets").is_dir():
-            shutil.copytree(self.bundle_dir / "assets", meta_dir / "assets", dirs_exist_ok=True)
+        # Always store sanitized manifest + hooks + assets under .packwrx when uninstaller or online updater is active
+        if mode != "none" or effective_manifest.online.enabled:
+            meta_dir = install_dir / ".packwrx"
+            meta_dir.mkdir(parents=True, exist_ok=True)
+            sanitized_manifest = effective_manifest.model_copy(deep=True)
+            sanitized_manifest.online.auth = sanitized_manifest.online.auth.sanitized_copy()
+            # Keep manifest.install.scope synchronized with installed scope for uninstaller/updater reference
+            sanitized_manifest.install.scope = ctx.scope  # type: ignore[assignment]
+            (meta_dir / "manifest.json").write_text(sanitized_manifest.to_json(), encoding="utf-8")
 
-        base_name = self.manifest.uninstaller.executable_name or "uninstall"
+            for folder_name in ("hooks", "assets"):
+                src_sub = self.bundle_dir / folder_name
+                dst_sub = meta_dir / folder_name
+                if src_sub.is_dir() and src_sub.resolve() != dst_sub.resolve():
+                    shutil.copytree(src_sub, dst_sub, dirs_exist_ok=True)
+
+            cred_path = meta_dir / "credentials.dat"
+            if (
+                effective_manifest.online.enabled
+                and merged_creds.has_any_secret()
+                and ctx.persist_remote_credentials
+            ):
+                cred_blob = seal_secret_payload(
+                    merged_creds.to_dict(),
+                    scope=ctx.scope,
+                    app_id=effective_manifest.app.id,
+                )
+                if os.name != "nt":
+                    tmp_cred = meta_dir / ".credentials.dat.tmp"
+                    fd = os.open(tmp_cred, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    try:
+                        os.write(fd, cred_blob)
+                    finally:
+                        os.close(fd)
+                    os.replace(tmp_cred, cred_path)
+                else:
+                    cred_path.write_bytes(cred_blob)
+            else:
+                cred_path.unlink(missing_ok=True)
+
+        uninstaller_path: Path | None = None
+        updater_path: Path | None = None
+
+        base_name = effective_manifest.uninstaller.executable_name or "uninstall"
+        upd_base = effective_manifest.online.auto_update.updater_executable_name or "packwrx-updater"
+        current_exe = Path(sys.executable).resolve() if getattr(sys, "frozen", False) else None
+
         if ctx.platform == "windows":
             bundled_uninst = self.bundle_dir / "uninstaller" / f"{base_name}.exe"
+            bundled_upd = self.bundle_dir / "uninstaller" / f"{upd_base}.exe"
+
             if mode == "gui" and bundled_uninst.is_file():
                 dest = install_dir / f"{base_name}.exe"
-                shutil.copy2(bundled_uninst, dest)
+                if not (current_exe and dest.exists() and dest.resolve() == current_exe):
+                    self._copy_runtime_binary(bundled_uninst, dest)
                 installed_files.append(dest.name)
-                return dest
-            ps_script = install_dir / f"{base_name}.ps1"
-            ps_script.write_text(
-                "\n".join([
-                    "param([switch]$Silent)",
+                uninstaller_path = dest
+                updater_path = dest
+            elif mode != "none":
+                ps_script = self._write_windows_script_uninstaller(
+                    install_dir, base_name, effective_manifest, ctx.scope
+                )
+                installed_files.append(ps_script.name)
+                uninstaller_path = ps_script
+
+            if auto_upd_needed and updater_path is None and bundled_upd.is_file():
+                dest_upd = install_dir / f"{upd_base}.exe"
+                if not (current_exe and dest_upd.exists() and dest_upd.resolve() == current_exe):
+                    self._copy_runtime_binary(bundled_upd, dest_upd)
+                installed_files.append(dest_upd.name)
+                updater_path = dest_upd
+        else:
+            bundled_uninst = self.bundle_dir / "uninstaller" / base_name
+            bundled_upd = self.bundle_dir / "uninstaller" / upd_base
+
+            if mode == "gui" and bundled_uninst.is_file():
+                dest = install_dir / base_name
+                self._copy_runtime_binary(bundled_uninst, dest)
+                installed_files.append(dest.name)
+                uninstaller_path = dest
+                updater_path = dest
+            elif mode != "none":
+                sh_script = self._write_linux_script_uninstaller(
+                    install_dir, base_name, effective_manifest, ctx.scope
+                )
+                installed_files.append(sh_script.name)
+                uninstaller_path = sh_script
+
+            if auto_upd_needed and updater_path is None and bundled_upd.is_file():
+                dest_upd = install_dir / upd_base
+                self._copy_runtime_binary(bundled_upd, dest_upd)
+                installed_files.append(dest_upd.name)
+                updater_path = dest_upd
+
+        return uninstaller_path, updater_path
+
+    def _write_windows_script_uninstaller(
+        self,
+        install_dir: Path,
+        base_name: str,
+        manifest: PackWrxManifest,
+        scope: str,
+    ) -> Path:
+        ps_script = install_dir / f"{base_name}.ps1"
+        reg_root = (
+            "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"
+            if scope == "machine"
+            else "HKEY_CURRENT_USER\\Environment"
+        )
+        ps_script.write_text(
+            "\n".join(
+                [
                     "$ErrorActionPreference = 'SilentlyContinue'",
                     "$dir = $PSScriptRoot",
                     "$receiptPath = Join-Path $dir '.hdw-install.json'",
-                    "if (Test-Path $receiptPath) {",
-                    "  $r = Get-Content $receiptPath -Raw | ConvertFrom-Json",
-                    "  foreach ($sc in @($r.shortcuts)) { if ($sc -and (Test-Path $sc)) { Remove-Item $sc -Force } }",
-                    "  foreach ($pe in @($r.pathEntries)) {",
-                    "    if ($pe) {",
-                    "      $cur = [Environment]::GetEnvironmentVariable('Path', 'User')",
-                    "      if ($cur) {",
-                    "        $kept = ($cur -split ';' | Where-Object { $_ -and $_.TrimEnd('\\/') -ne $pe.TrimEnd('\\/') }) -join ';'",
-                    "        [Environment]::SetEnvironmentVariable('Path', $kept, 'User')",
-                    "      }",
+                    "if (Test-Path -LiteralPath $receiptPath) {",
+                    "  $r = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json",
+                    "  if ($r.updateTaskName) { schtasks.exe /Delete /TN $r.updateTaskName /F | Out-Null }",
+                    "  foreach ($sc in @($r.shortcuts)) { if ($sc -and (Test-Path -LiteralPath $sc)) { Remove-Item -LiteralPath $sc -Force } }",
+                    "  $peList = @($r.pathEntries | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\\/').ToLowerInvariant() })",
+                    "  if ($peList.Count -gt 0) {",
+                    f"    $rkPath = '{reg_root}'",
+                    "    $raw = [Microsoft.Win32.Registry]::GetValue($rkPath, 'Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)",
+                    "    if ($raw) {",
+                    "      $kept = ($raw -split ';' | Where-Object { $_ -and ($peList -notcontains $_.TrimEnd('\\/').ToLowerInvariant()) }) -join ';'",
+                    "      [Microsoft.Win32.Registry]::SetValue($rkPath, 'Path', $kept, [Microsoft.Win32.RegistryValueKind]::ExpandString)",
                     "    }",
                     "  }",
                     "  if ($r.uninstallRegistryKey) {",
-                    "    $rk = $r.uninstallRegistryKey -replace '^HKCU\\\\', 'HKCU:\\'",
-                    "    if (Test-Path $rk) { Remove-Item $rk -Force }",
+                    "    $rk = $r.uninstallRegistryKey -replace '^HKCU\\\\', 'HKCU:\\' -replace '^HKLM\\\\', 'HKLM:\\'",
+                    "    if (Test-Path -LiteralPath $rk) { Remove-Item -LiteralPath $rk -Force }",
                     "  }",
                     "  foreach ($f in @($r.files)) {",
                     "    $fp = Join-Path $dir $f",
-                    "    if ((Test-Path $fp) -and ($fp -ne $PSCommandPath)) { Remove-Item $fp -Force }",
+                    "    if ((Test-Path -LiteralPath $fp) -and ($fp -ne $PSCommandPath)) { Remove-Item -LiteralPath $fp -Force }",
                     "  }",
                     "}",
-                    "Remove-Item (Join-Path $dir '.packwrx') -Recurse -Force",
-                    "Remove-Item $receiptPath -Force",
-                    "Get-ChildItem -Path $dir -Recurse -Directory -Force | Sort-Object { $_.FullName.Length } -Descending | ForEach-Object { if (-not (Get-ChildItem -Path $_.FullName -Force)) { Remove-Item $_.FullName -Force } }",
-                    "Start-Process cmd.exe -WindowStyle Hidden -ArgumentList \"/c ping 127.0.0.1 -n 3 >nul & del /f /q `\"$PSCommandPath`\" & rmdir `\"$dir`\"\"",
+                    "Remove-Item -LiteralPath (Join-Path $dir '.packwrx') -Recurse -Force",
+                    "Remove-Item -LiteralPath $receiptPath -Force",
+                    "Get-ChildItem -LiteralPath $dir -Recurse -Directory -Force | Sort-Object { $_.FullName.Length } -Descending | ForEach-Object { if (-not (Get-ChildItem -LiteralPath $_.FullName -Force)) { Remove-Item -LiteralPath $_.FullName -Force } }",
+                    "$exeLit = $PSCommandPath -replace \"'\", \"''\"",
+                    "$dirLit = $dir -replace \"'\", \"''\"",
+                    f"$delTemplate = @'\n{_build_windows_self_delete_ps('__EXE__', '__DIR__')}\n'@",
+                    "$delCmd = $delTemplate.Replace('__EXE__', $exeLit).Replace('__DIR__', $dirLit)",
+                    "$b64 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($delCmd))",
+                    "$parentDir = Split-Path -Parent $dir",
+                    "Start-Process powershell.exe -WindowStyle Hidden -WorkingDirectory $parentDir -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand',$b64)",
                     "",
-                ]),
-                encoding="utf-8",
-            )
-            installed_files.append(ps_script.name)
-            return ps_script
+                ]
+            ),
+            encoding="utf-8",
+        )
+        return ps_script
 
-        bundled_uninst = self.bundle_dir / "uninstaller" / base_name
-        if mode == "gui" and bundled_uninst.is_file():
-            dest = install_dir / base_name
-            shutil.copy2(bundled_uninst, dest)
-            os.chmod(dest, 0o755)
-            installed_files.append(dest.name)
-            return dest
-
+    def _write_linux_script_uninstaller(
+        self,
+        install_dir: Path,
+        base_name: str,
+        manifest: PackWrxManifest,
+        scope: str,
+    ) -> Path:
         sh_script = install_dir / f"{base_name}.sh"
+        safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", manifest.app.id)
         sh_script.write_text(
-            "\n".join([
-                "#!/usr/bin/env bash",
-                "set -euo pipefail",
-                'DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"',
-                'RECEIPT="$DIR/.hdw-install.json"',
-                'if [[ -f "$RECEIPT" ]] && command -v python3 >/dev/null 2>&1; then',
-                '  python3 - "$DIR" "$RECEIPT" <<\'PY\'',
-                "import json, pathlib, shutil, sys",
-                "d, rp = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])",
-                "r = json.loads(rp.read_text(encoding='utf-8'))",
-                "for s in r.get('symlinks', []):",
-                "    p = pathlib.Path(s)",
-                "    if p.is_symlink() or p.is_file(): p.unlink(missing_ok=True)",
-                "for k in ('desktopFile', 'iconFile'):",
-                "    v = r.get(k)",
-                "    if v: pathlib.Path(v).unlink(missing_ok=True)",
-                "for f in r.get('files', []):",
-                "    t = d / f",
-                "    if t.is_file(): t.unlink(missing_ok=True)",
-                "PY",
-                "fi",
-                'rm -rf "$DIR/.packwrx" "$RECEIPT" "$DIR/' + f"{base_name}.sh" + '"',
-                'find "$DIR" -depth -type d -empty -delete 2>/dev/null || true',
-                'rmdir "$DIR" 2>/dev/null || true',
-                "",
-            ]),
+            "\n".join(
+                [
+                    "#!/usr/bin/env bash",
+                    "set -euo pipefail",
+                    'DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"',
+                    'RECEIPT="$DIR/.hdw-install.json"',
+                    'if [[ -f "$RECEIPT" ]] && command -v python3 >/dev/null 2>&1; then',
+                    '  python3 - "$DIR" "$RECEIPT" <<\'PY\'',
+                    "import json, pathlib, re, subprocess, shutil, sys",
+                    "d, rp = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])",
+                    "r = json.loads(rp.read_text(encoding='utf-8'))",
+                    "scope = r.get('scope', 'user')",
+                    "app_id = r.get('appId', '')",
+                    "sched_files = r.get('updateSchedulerFiles', [])",
+                    "if shutil.which('systemctl'):",
+                    "    flag = [] if scope == 'machine' else ['--user']",
+                    "    for sf in sched_files:",
+                    "        if str(sf).endswith('.timer'):",
+                    "            subprocess.run(['systemctl', *flag, 'disable', '--now', pathlib.Path(sf).name], check=False)",
+                    "for sf in sched_files:",
+                    "    if sf: pathlib.Path(sf).unlink(missing_ok=True)",
+                    "for pf in r.get('linuxProfileFiles', []):",
+                    "    if pf: pathlib.Path(pf).unlink(missing_ok=True)",
+                    "if scope == 'user' and app_id:",
+                    "    prof = pathlib.Path.home() / '.profile'",
+                    "    if prof.is_file():",
+                    "        txt = prof.read_text(encoding='utf-8')",
+                    "        bm, em = f'# >>> packwrx:{app_id} >>>', f'# <<< packwrx:{app_id} <<<'",
+                    "        if bm in txt and em in txt:",
+                    "            prof.write_text(re.sub(rf'\\n?{re.escape(bm)}[\\s\\S]*?{re.escape(em)}\\n?', '\\n', txt).lstrip('\\n'), encoding='utf-8')",
+                    "if app_id:",
+                    f"    idx_name = '{safe_id}.json'",
+                    "    idx_p = (pathlib.Path('/var/lib/packwrx/installed') if scope == 'machine' else pathlib.Path.home() / '.local/share/packwrx/installed') / idx_name",
+                    "    idx_p.unlink(missing_ok=True)",
+                    "for s in r.get('symlinks', []):",
+                    "    p = pathlib.Path(s)",
+                    "    if p.is_symlink() or p.is_file(): p.unlink(missing_ok=True)",
+                    "for k in ('desktopFile', 'iconFile'):",
+                    "    v = r.get(k)",
+                    "    if v: pathlib.Path(v).unlink(missing_ok=True)",
+                    "for f in r.get('files', []):",
+                    "    t = d / f",
+                    "    if t.is_file() or t.is_symlink(): t.unlink(missing_ok=True)",
+                    "PY",
+                    "fi",
+                    'rm -rf "$DIR/.packwrx" "$RECEIPT" "$DIR/' + f"{base_name}.sh" + '"',
+                    'find "$DIR" -depth -type d -empty -delete 2>/dev/null || true',
+                    'rmdir "$DIR" 2>/dev/null || true',
+                    "",
+                ]
+            ),
             encoding="utf-8",
         )
         os.chmod(sh_script, 0o755)
-        installed_files.append(sh_script.name)
         return sh_script
 
     def _configure_windows(
         self,
+        manifest: PackWrxManifest,
         install_dir: Path,
         main_exe: Path,
         uninstaller_path: Path | None,
+        updater_path: Path | None,
         bundled_icon: Path | None,
         installed_files: list[str],
         ctx: InstallContext,
     ) -> tuple[list[str], list[str], str]:
         shortcuts: list[str] = []
         path_entries: list[str] = []
+        scope = ctx.scope
 
-        icon_for_shortcut = bundled_icon if (bundled_icon and bundled_icon.suffix.lower() == ".ico") else None
-        if icon_for_shortcut and icon_for_shortcut.is_file():
-            installed_icon = install_dir / ".packwrx" / "assets" / icon_for_shortcut.name
+        icon_for_shortcut: Path | None = None
+        if bundled_icon and bundled_icon.suffix.lower() == ".ico" and bundled_icon.is_file():
+            installed_icon = install_dir / ".packwrx" / "assets" / bundled_icon.name
             if installed_icon.is_file():
                 icon_for_shortcut = installed_icon
-        elif main_exe.is_file():
+        if icon_for_shortcut is None and main_exe.is_file():
             icon_for_shortcut = main_exe
 
-        sc = self.manifest.install.shortcuts
+        sc = manifest.install.shortcuts
         if sc.start_menu and main_exe.is_file() and os.name == "nt":
-            start_menu_root = Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
-            folder = start_menu_root / (sc.start_menu_folder or self.manifest.app.name)
+            if scope == "machine":
+                start_menu_root = (
+                    Path(os.environ.get("ProgramData") or "C:\\ProgramData")
+                    / "Microsoft"
+                    / "Windows"
+                    / "Start Menu"
+                    / "Programs"
+                )
+            else:
+                start_menu_root = (
+                    Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming")))
+                    / "Microsoft"
+                    / "Windows"
+                    / "Start Menu"
+                    / "Programs"
+                )
+            folder = start_menu_root / (sc.start_menu_folder or manifest.app.name)
             lnk = create_windows_shortcut(
-                folder / f"{self.manifest.app.effective_display_name}.lnk",
+                folder / f"{manifest.app.effective_display_name}.lnk",
                 main_exe,
                 install_dir,
-                description=self.manifest.app.tagline or self.manifest.app.description,
+                description=manifest.app.tagline or manifest.app.description,
                 icon_path=icon_for_shortcut,
             )
             shortcuts.append(str(lnk))
+
+            if manifest.online.enabled and manifest.online.auto_update.enabled and updater_path and updater_path.suffix.lower() == ".exe":
+                upd_lnk = create_windows_shortcut(
+                    folder / f"Check for {manifest.app.name} Updates.lnk",
+                    updater_path,
+                    install_dir,
+                    description=f"Check for updates to {manifest.app.effective_display_name}",
+                    icon_path=icon_for_shortcut,
+                    arguments=f'--update-ui --dir "{install_dir}"',
+                )
+                shortcuts.append(str(upd_lnk))
+
             if uninstaller_path and uninstaller_path.suffix.lower() == ".exe":
                 ulnk = create_windows_shortcut(
-                    folder / f"Uninstall {self.manifest.app.name}.lnk",
+                    folder / f"Uninstall {manifest.app.name}.lnk",
                     uninstaller_path,
                     install_dir,
-                    description=f"Uninstall {self.manifest.app.effective_display_name}",
+                    description=f"Uninstall {manifest.app.effective_display_name}",
                     icon_path=icon_for_shortcut,
                 )
                 shortcuts.append(str(ulnk))
 
         if sc.desktop and ctx.create_desktop_shortcut and main_exe.is_file() and os.name == "nt":
-            desktop_dir = Path(os.environ.get("USERPROFILE", str(Path.home()))) / "Desktop"
+            if scope == "machine":
+                desktop_dir = Path(os.environ.get("PUBLIC") or "C:\\Users\\Public") / "Desktop"
+            else:
+                desktop_dir = Path(os.environ.get("USERPROFILE", str(Path.home()))) / "Desktop"
             dlnk = create_windows_shortcut(
-                desktop_dir / f"{self.manifest.app.effective_display_name}.lnk",
+                desktop_dir / f"{manifest.app.effective_display_name}.lnk",
                 main_exe,
                 install_dir,
-                description=self.manifest.app.tagline or self.manifest.app.description,
+                description=manifest.app.tagline or manifest.app.description,
                 icon_path=icon_for_shortcut,
             )
             shortcuts.append(str(dlnk))
 
-        if self.manifest.install.add_to_path.enabled and ctx.add_to_path:
-            subdirs = self.manifest.install.add_to_path.subdirs
+        if manifest.install.add_to_path.enabled and ctx.add_to_path:
+            subdirs = manifest.install.add_to_path.subdirs
             targets = [install_dir / s for s in subdirs] if subdirs else [install_dir]
-            path_entries = add_windows_user_path(targets)
+            path_entries = add_windows_path(targets, scope=scope)
 
-        total_bytes = sum((install_dir / rel).stat().st_size for rel in set(installed_files) if (install_dir / rel).is_file())
-        est_kb = self.manifest.install.estimated_size_kb or max(1, total_bytes // 1024)
+        total_bytes = sum(
+            (install_dir / rel).stat().st_size for rel in set(installed_files) if (install_dir / rel).is_file()
+        )
+        est_kb = manifest.install.estimated_size_kb or max(1, total_bytes // 1024)
 
         if uninstaller_path and uninstaller_path.suffix.lower() == ".exe":
             uninst_cmd = f'"{uninstaller_path}"'
@@ -382,12 +1214,13 @@ class InstallEngine:
             quiet_cmd = uninst_cmd
 
         reg_key = register_windows_uninstall(
-            manifest=self.manifest,
+            manifest=manifest,
             install_dir=install_dir,
             uninstaller_cmd=uninst_cmd,
             quiet_uninstall_cmd=quiet_cmd,
             display_icon=icon_for_shortcut,
             estimated_kb=est_kb,
+            scope=scope,
         )
         return shortcuts, path_entries, reg_key
 
@@ -425,7 +1258,21 @@ class UninstallEngine:
         self.hooks, _ = load_hooks(manifest, self.bundle_dir)
 
     def run_uninstall(self, ctx: InstallContext) -> None:
-        receipt = InstallReceipt.load(self.install_dir)
+        try:
+            receipt = InstallReceipt.load(self.install_dir)
+        except Exception:
+            receipt = None
+        scope = receipt.scope if receipt and receipt.scope else ctx.scope
+        ctx.scope = scope
+        with acquire_install_lock(self.manifest.app.id, scope=scope):
+            self._run_uninstall_locked(ctx, receipt, scope)
+
+    def _run_uninstall_locked(
+        self,
+        ctx: InstallContext,
+        receipt: InstallReceipt | None,
+        scope: str,
+    ) -> None:
         ctx.log(f"Uninstalling {self.manifest.app.effective_display_name}...")
         ctx.set_progress(10, "Stopping running application processes...")
         close_running_processes(
@@ -438,55 +1285,29 @@ class UninstallEngine:
         self.hooks.before_uninstall(ctx)
 
         if receipt:
-            ctx.set_progress(45, "Removing shortcuts, PATH entries, and registration...")
-            for sc in receipt.shortcuts:
-                p = Path(sc)
-                if p.is_file():
-                    try:
-                        p.unlink()
-                    except OSError:
-                        pass
-                # Prune empty Start Menu app folder
-                if p.parent.is_dir() and not any(p.parent.iterdir()):
-                    try:
-                        p.parent.rmdir()
-                    except OSError:
-                        pass
-
-            for sym in receipt.symlinks:
-                p = Path(sym)
-                if p.is_symlink() or p.is_file():
-                    try:
-                        p.unlink()
-                    except OSError:
-                        pass
-
-            if receipt.pathEntries and ctx.platform == "windows":
-                remove_windows_user_path(receipt.pathEntries)
-
-            if receipt.uninstallRegistryKey and ctx.platform == "windows":
-                unregister_windows_uninstall(receipt.uninstallRegistryKey)
-
-            for f_str in (receipt.desktopFile, receipt.iconFile):
-                if f_str:
-                    fp = Path(f_str)
-                    if fp.is_file():
-                        try:
-                            fp.unlink()
-                        except OSError:
-                            pass
-
-            ctx.set_progress(70, "Removing application files...")
-            current_exe = Path(sys.executable).resolve() if getattr(sys, "frozen", False) else None
-            for rel in receipt.files:
-                target = self.install_dir / rel
-                if target.is_file():
-                    if os.name == "nt" and current_exe and target.resolve() == current_exe:
-                        continue
-                    try:
-                        target.unlink()
-                    except OSError:
-                        pass
+            ctx.set_progress(45, "Removing scheduled updates, shortcuts, PATH, and tracked files...")
+            _cleanup_receipt_artifacts(
+                self.install_dir,
+                receipt,
+                fallback_app_id=self.manifest.app.id,
+                scope=scope,
+                platform_name=ctx.platform,
+                log_cb=ctx.log,
+            )
+        else:
+            unregister_update_scheduler(
+                self.manifest.app.id,
+                scope=scope,
+                platform_name=ctx.platform,
+                log_cb=ctx.log,
+            )
+            if ctx.platform == "linux":
+                remove_linux_path_integration(self.manifest.app.id, (), scope=scope)
+                remove_linux_install_index(self.manifest.app.id, scope=scope)
+            elif ctx.platform == "windows":
+                unregister_windows_uninstall(
+                    f"{'HKLM' if scope == 'machine' else 'HKCU'}\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{self.manifest.app.id}"
+                )
 
         # Remove .hdw-install.json and .packwrx metadata
         receipt_path = self.install_dir / RECEIPT_FILENAME
@@ -500,22 +1321,36 @@ class UninstallEngine:
             shutil.rmtree(meta_dir, ignore_errors=True)
 
         # Prune empty subdirectories bottom-up
-        for sub in sorted(self.install_dir.rglob("*"), key=lambda p: len(p.parts), reverse=True):
-            if sub.is_dir() and not any(sub.iterdir()):
-                try:
-                    sub.rmdir()
-                except OSError:
-                    pass
+        if self.install_dir.is_dir():
+            for sub in sorted(self.install_dir.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+                if sub.is_dir() and not any(sub.iterdir()):
+                    try:
+                        sub.rmdir()
+                    except OSError:
+                        pass
 
         ctx.set_progress(90, "Running post-uninstall hooks...")
         self.hooks.after_uninstall(ctx)
 
-        # Clean up install_dir (or schedule self-delete if running frozen inside install_dir on Windows)
+        # Clean up install_dir (safe EncodedCommand retry self-delete on frozen Windows)
         if getattr(sys, "frozen", False) and os.name == "nt":
             exe_path = Path(sys.executable).resolve()
-            if self.install_dir.resolve() in exe_path.parents or self.install_dir.resolve() == exe_path.parent:
-                cmd_line = f'cmd.exe /c "ping 127.0.0.1 -n 4 >nul & del /f /q "{exe_path}" & rmdir "{self.install_dir}""'
-                subprocess.Popen(cmd_line, creationflags=subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS)
+            if self.install_dir.resolve() in exe_path.parents:
+                ps_script = _build_windows_self_delete_ps(exe_path, self.install_dir)
+                b64 = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+                ps_exe = shutil.which("powershell") or "powershell.exe"
+                parent_cwd = (
+                    self.install_dir.parent if self.install_dir.parent.is_dir() else Path(tempfile.gettempdir())
+                )
+                subprocess.Popen(
+                    [ps_exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", b64],
+                    cwd=str(parent_cwd),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                    creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
+                )
         else:
             if self.install_dir.is_dir() and not any(self.install_dir.iterdir()):
                 try:

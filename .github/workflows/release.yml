@@ -54,7 +54,7 @@ jobs:
           echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
 
   release-windows:
-    name: Build PackWrx Windows Installer & Portable Zip
+    name: Build PackWrx Windows Installers (Online + Offline)
     needs: prepare
     runs-on: windows-latest
     permissions:
@@ -75,7 +75,7 @@ jobs:
           python -m pip install -e ".[dev]"
           pytest -v
 
-      - name: Build PackWrx Windows Setup Installer & Portable Zip
+      - name: Build PackWrx Windows Online & Offline Installers + Payload
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
@@ -83,7 +83,7 @@ jobs:
           pwsh -ExecutionPolicy Bypass -File scripts/publish-windows.ps1 -Version $env:RELEASE_VERSION
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: E2E verify PackWrx Windows Setup Installer
+      - name: E2E verify PackWrx Windows Offline Installer
         shell: pwsh
         run: |
           $exe = Get-ChildItem artifacts/PackWrx-Setup-*.exe | Select-Object -First 1 -ExpandProperty FullName
@@ -105,14 +105,14 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Sign Windows Setup Installer (Optional Azure Artifact Signing)
+      - name: Sign Windows Online & Offline Installers (Optional Azure Artifact Signing)
         if: ${{ vars.ENABLE_AZURE_SIGNING == 'true' }}
         uses: azure/artifact-signing-action@v2
         with:
           endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
           signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
           certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
-          files: ${{ github.workspace }}\artifacts\PackWrx-Setup-${{ needs.prepare.outputs.version }}-win-x64.exe
+          files: ${{ github.workspace }}\artifacts\PackWrx-Setup-${{ needs.prepare.outputs.version }}-win-x64.exe,${{ github.workspace }}\artifacts\PackWrx-Online-Setup-${{ needs.prepare.outputs.version }}-win-x64.exe
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
@@ -123,12 +123,13 @@ jobs:
           name: release-windows
           path: |
             artifacts/PackWrx-Setup-*.exe
-            artifacts/PackWrx-*-win-x64-portable.zip
+            artifacts/PackWrx-Online-Setup-*.exe
+            artifacts/PackWrx-*.7z
           retention-days: 1
           if-no-files-found: error
 
   release-linux:
-    name: Build PackWrx Linux Installer & Tarball
+    name: Build PackWrx Linux Installers (Online + Offline)
     needs: prepare
     runs-on: ubuntu-24.04
     steps:
@@ -151,14 +152,14 @@ jobs:
           python -m pip install -e ".[dev]"
           pytest -v
 
-      - name: Build PackWrx Linux .run installer & .tar.gz tarball
+      - name: Build PackWrx Linux Online & Offline .run Installers + Payload
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           chmod +x scripts/publish-linux.sh
           bash scripts/publish-linux.sh "$RELEASE_VERSION" linux-x64
 
-      - name: E2E verify PackWrx Linux .run installer
+      - name: E2E verify PackWrx Linux Offline .run Installer
         run: |
           SELF_RUN="$(ls artifacts/packwrx-installer-*.run | head -n 1)"
           TARGET="${RUNNER_TEMP}/packwrx-rel-e2e"
@@ -174,7 +175,8 @@ jobs:
           name: release-linux
           path: |
             artifacts/packwrx-installer-*.run
-            artifacts/PackWrx-*-linux-x64.tar.gz
+            artifacts/packwrx-online-installer-*.run
+            artifacts/packwrx-*.7z
           retention-days: 1
           if-no-files-found: error
 
@@ -194,9 +196,10 @@ jobs:
           name: release-linux
           path: release-assets
 
-      - name: Generate SHA256SUMS.txt
+      - name: Strip internal .7z payloads & generate SHA256SUMS.txt
         run: |
           cd release-assets
+          rm -f *.7z
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
@@ -214,9 +217,11 @@ jobs:
             MIT License — Free & Open-Source Developer Tooling by HoneaDevWrx.
 
             ### Installation
-            - **Windows Installer (`PackWrx-Setup-${{ needs.prepare.outputs.version }}-win-x64.exe`):** Per-user install with clean `packwrx` PATH registration and `packwrx update install` SHA-256 self-updates.
-            - **Linux Installer (`packwrx-installer-${{ needs.prepare.outputs.version }}-linux-x64.run`):** `chmod +x` and run to install `~/.local/bin/packwrx` with `packwrx update install` support.
-            - **Portable Archives:** Windows `.zip` and Linux `.tar.gz`, or `pip install git+https://github.com/HoneaDevWrx/PackWrx.git`.
+            - **Windows Online Installer (`PackWrx-Online-Setup-${{ needs.prepare.outputs.version }}-win-x64.exe`):** Thin web installer supporting Per-User or Global (`Program Files` + UAC) installs and managed periodic SHA-256 updates.
+            - **Windows Offline Installer (`PackWrx-Setup-${{ needs.prepare.outputs.version }}-win-x64.exe`):** Full bundled self-installer with Per-User or Global UAC install and `packwrx update install` SHA-256 self-updates.
+            - **Linux Online Installer (`packwrx-online-installer-${{ needs.prepare.outputs.version }}-linux-x64.run`):** `chmod +x` and run for Per-User or Global (`/opt` + `pkexec`/`sudo`) network install.
+            - **Linux Offline Installer (`packwrx-installer-${{ needs.prepare.outputs.version }}-linux-x64.run`):** Full bundled Linux installer with XDG desktop/PATH integration.
+            - **Python Source (`pip`):** `pip install git+https://github.com/HoneaDevWrx/PackWrx.git`.
 
   publish-blob-release:
     name: Publish Latest Release to Azure Blob Storage
@@ -283,13 +288,29 @@ jobs:
               "publishedAtUtc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "releaseNotesUrl": "https://www.honeadevwrx.com/downloads#packwrx",
               "assets": {
-                  "windowsInstaller": find_first(lambda n: "setup" in n and n.endswith(".exe")) or find_first(lambda n: n.endswith(".exe")),
-                  "windowsPortable": find_first(lambda n: n.endswith(".zip")),
-                  "linuxInstaller": find_first(lambda n: n.endswith(".run")),
-                  "linuxTarGz": find_first(lambda n: n.endswith(".tar.gz")),
+                  "windowsOnlineInstaller": find_first(lambda n: "online" in n and n.endswith(".exe")),
+                  "windowsInstaller": find_first(lambda n: "online" not in n and n.endswith(".exe")),
+                  "windowsPayload": find_first(lambda n: ("win" in n or "windows" in n) and n.endswith(".7z")),
+                  "windowsPortable": None,
+                  "linuxOnlineInstaller": find_first(lambda n: "online" in n and n.endswith(".run")),
+                  "linuxInstaller": find_first(lambda n: "online" not in n and n.endswith(".run")),
+                  "linuxPayload": find_first(lambda n: "linux" in n and n.endswith(".7z")),
+                  "linuxTarGz": None,
                   "checksums": find_first(lambda n: n == "sha256sums.txt"),
               },
           }
+          required = [
+              "windowsOnlineInstaller",
+              "windowsInstaller",
+              "windowsPayload",
+              "linuxOnlineInstaller",
+              "linuxInstaller",
+              "linuxPayload",
+              "checksums",
+          ]
+          missing = [k for k in required if not manifest["assets"].get(k)]
+          if missing:
+              raise SystemExit(f"Missing required release assets for latest.json: {missing}")
           pathlib.Path("latest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
           print(pathlib.Path("latest.json").read_text(encoding="utf-8"))
           PY

@@ -1,0 +1,353 @@
+"""Themed Qt6 standalone updater dialog for PackWrx-managed online applications."""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QThread, QUrl, Signal
+from PySide6.QtGui import QCloseEvent, QDesktopServices
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from packwrx.engine.elevation import is_elevated, relaunch_elevated
+from packwrx.engine.online_updater import (
+    AppUpdateStatus,
+    apply_installed_app_update,
+    check_installed_app_update,
+    skip_version,
+)
+from packwrx.engine.security import resolve_bundle_file
+from packwrx.schema.manifest import PackWrxManifest
+from packwrx.themes.presets import ResolvedTheme, resolve_theme
+from packwrx.themes.stylesheet import build_stylesheet
+from packwrx.ui.assets import load_pixmap, load_window_icon
+from packwrx.ui.widgets import FramelessTitleBar
+
+
+class _CheckUpdateWorker(QThread):
+    completed = Signal(object)
+
+    def __init__(self, install_dir: Path) -> None:
+        super().__init__()
+        self._install_dir = install_dir
+
+    def run(self) -> None:
+        status = check_installed_app_update(self._install_dir, ignore_skipped=True)
+        self.completed.emit(status)
+
+
+class _ApplyUpdateWorker(QThread):
+    progress = Signal(int, str)
+    log = Signal(str)
+    finished_result = Signal(bool, str)
+
+    def __init__(self, install_dir: Path, status: AppUpdateStatus) -> None:
+        super().__init__()
+        self._install_dir = install_dir
+        self._status = status
+
+    def run(self) -> None:
+        try:
+            ok, msg = apply_installed_app_update(
+                self._install_dir,
+                status=self._status,
+                scheduled=False,
+                progress_cb=lambda pct, text: self.progress.emit(pct, text),
+                log_cb=lambda text: self.log.emit(text),
+            )
+            self.finished_result.emit(ok, msg)
+        except Exception as exc:
+            self.finished_result.emit(False, str(exc))
+
+
+class UpdateDialog(QWidget):
+    """Frameless modern Qt6 update checker & installer dialog for installed PackWrx apps."""
+
+    def __init__(
+        self,
+        manifest: PackWrxManifest,
+        bundle_dir: Path,
+        install_dir: Path,
+        initial_status: AppUpdateStatus | None = None,
+        auto_check: bool = True,
+    ) -> None:
+        super().__init__()
+        self.manifest = manifest
+        self.bundle_dir = bundle_dir
+        self.install_dir = install_dir
+        self.theme: ResolvedTheme = resolve_theme(manifest.theme)
+        self.icon_path = resolve_bundle_file(bundle_dir, manifest.branding.icon)
+        self.logo_path = resolve_bundle_file(bundle_dir, manifest.branding.logo) or self.icon_path
+
+        self._status: AppUpdateStatus | None = initial_status
+        self._check_worker: _CheckUpdateWorker | None = None
+        self._apply_worker: _ApplyUpdateWorker | None = None
+
+        self.setWindowTitle(f"{manifest.app.effective_display_name} Updates")
+        self.setWindowIcon(load_window_icon(self.icon_path))
+        self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.resize(620, 440)
+        self.setMinimumSize(540, 380)
+
+        self._build_ui()
+        self.setStyleSheet(build_stylesheet(self.theme))
+
+        if initial_status is not None:
+            self._apply_status(initial_status)
+        elif auto_check:
+            self._start_check()
+
+    def _build_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        frame = QFrame()
+        frame.setObjectName("WizardFrame")
+        f_lay = QVBoxLayout(frame)
+        f_lay.setContentsMargins(0, 0, 0, 0)
+        f_lay.setSpacing(0)
+
+        f_lay.addWidget(
+            FramelessTitleBar(f"{self.manifest.app.effective_display_name} — Updater", self.icon_path, self)
+        )
+
+        content = QFrame()
+        content.setObjectName("ContentStage")
+        c_lay = QVBoxLayout(content)
+        c_lay.setContentsMargins(24, 20, 24, 16)
+        c_lay.setSpacing(14)
+
+        hero = QFrame()
+        hero.setObjectName("HeroCard")
+        h_lay = QHBoxLayout(hero)
+        h_lay.setContentsMargins(16, 16, 16, 16)
+        h_lay.setSpacing(14)
+
+        logo_lbl = QLabel()
+        logo_lbl.setPixmap(load_pixmap(self.logo_path, 52, 52))
+        logo_lbl.setFixedSize(52, 52)
+        h_lay.addWidget(logo_lbl)
+
+        text_col = QVBoxLayout()
+        text_col.setSpacing(4)
+        self.title_lbl = QLabel("Checking for updates...")
+        self.title_lbl.setObjectName("PageTitle")
+        self.title_lbl.setWordWrap(True)
+        text_col.addWidget(self.title_lbl)
+
+        self.subtitle_lbl = QLabel(
+            f"Installed version: v{self.manifest.app.version}  •  {self.install_dir}"
+        )
+        self.subtitle_lbl.setObjectName("PageSubtitle")
+        self.subtitle_lbl.setWordWrap(True)
+        text_col.addWidget(self.subtitle_lbl)
+        h_lay.addLayout(text_col, 1)
+        c_lay.addWidget(hero)
+
+        status_card = QFrame()
+        status_card.setObjectName("GlassCard")
+        s_lay = QVBoxLayout(status_card)
+        s_lay.setContentsMargins(14, 14, 14, 14)
+        s_lay.setSpacing(10)
+
+        self.detail_lbl = QLabel("Querying configured PackWrx online package source...")
+        self.detail_lbl.setStyleSheet(f"color: {self.theme.text_secondary}; font-size: 13px;")
+        self.detail_lbl.setWordWrap(True)
+        s_lay.addWidget(self.detail_lbl)
+
+        self.notes_btn = QPushButton("View Release Notes ↗")
+        self.notes_btn.setObjectName("GhostLinkBtn")
+        self.notes_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.notes_btn.setVisible(False)
+        self.notes_btn.clicked.connect(self._open_release_notes)
+        s_lay.addWidget(self.notes_btn)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 0)
+        s_lay.addWidget(self.progress_bar)
+
+        self.log_box = QPlainTextEdit()
+        self.log_box.setReadOnly(True)
+        self.log_box.setVisible(False)
+        self.log_box.setMinimumHeight(110)
+        s_lay.addWidget(self.log_box, 1)
+
+        c_lay.addWidget(status_card, 1)
+        f_lay.addWidget(content, 1)
+
+        footer = QFrame()
+        footer.setObjectName("ActionFooter")
+        footer.setFixedHeight(60)
+        foot_lay = QHBoxLayout(footer)
+        foot_lay.setContentsMargins(24, 10, 24, 10)
+        foot_lay.setSpacing(10)
+
+        self.skip_btn = QPushButton("Skip Version")
+        self.skip_btn.setObjectName("SecondaryButton")
+        self.skip_btn.setVisible(False)
+        self.skip_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.skip_btn.clicked.connect(self._on_skip)
+        foot_lay.addWidget(self.skip_btn)
+
+        foot_lay.addStretch(1)
+
+        self.close_btn = QPushButton("Close")
+        self.close_btn.setObjectName("SecondaryButton")
+        self.close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.close_btn.clicked.connect(self.close)
+        foot_lay.addWidget(self.close_btn)
+
+        self.update_btn = QPushButton("Update Now")
+        self.update_btn.setObjectName("PrimaryButton")
+        self.update_btn.setVisible(False)
+        self.update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.update_btn.clicked.connect(self._on_update_now)
+        foot_lay.addWidget(self.update_btn)
+
+        f_lay.addWidget(footer)
+        outer.addWidget(frame)
+
+    def _start_check(self) -> None:
+        self.progress_bar.setRange(0, 0)
+        self._check_worker = _CheckUpdateWorker(self.install_dir)
+        self._check_worker.completed.connect(self._apply_status)
+        self._check_worker.start()
+
+    def _apply_status(self, status: AppUpdateStatus) -> None:
+        self._status = status
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(100 if status.status == "up_to_date" else 0)
+        self.notes_btn.setVisible(bool(status.release_notes_url))
+
+        if status.status == "update_available":
+            self.title_lbl.setText(f"Update Available: v{status.latest_version}")
+            self.subtitle_lbl.setText(
+                f"Installed: v{status.current_version}  →  Available: v{status.latest_version}"
+            )
+            pkg_msg = ""
+            if status.package_updates:
+                names = ", ".join(f"{k} ({v[0]} → {v[1]})" for k, v in status.package_updates.items())
+                pkg_msg = f"\nComponent updates: {names}"
+            self.detail_lbl.setText(
+                f"A SHA-256 verified update is ready to download and replace the existing installation.{pkg_msg}"
+            )
+            self.update_btn.setVisible(True)
+            self.update_btn.setEnabled(True)
+            self.skip_btn.setVisible(bool(status.latest_version))
+            self.close_btn.setText("Remind Later")
+        elif status.status == "up_to_date":
+            self.title_lbl.setText(f"{status.app_name} is Up to Date")
+            self.subtitle_lbl.setText(f"Version v{status.current_version}")
+            self.detail_lbl.setText(status.message)
+            self.update_btn.setVisible(False)
+            self.skip_btn.setVisible(False)
+            self.close_btn.setText("Close")
+        else:
+            self.title_lbl.setText("Update Check Unavailable")
+            self.subtitle_lbl.setText(f"Installed version: v{status.current_version}")
+            self.detail_lbl.setText(status.message)
+            self.update_btn.setVisible(False)
+            self.skip_btn.setVisible(False)
+            self.close_btn.setText("Close")
+
+    def _open_release_notes(self) -> None:
+        if self._status and self._status.release_notes_url:
+            QDesktopServices.openUrl(QUrl(self._status.release_notes_url))
+
+    def _on_skip(self) -> None:
+        if self._status and self._status.latest_version:
+            skip_version(self.install_dir, self._status.latest_version)
+        self.close()
+
+    def _on_update_now(self) -> None:
+        if not self._status or (self._apply_worker and self._apply_worker.isRunning()):
+            return
+
+        if self._status.scope == "machine" and not is_elevated():
+            try:
+                rc = relaunch_elevated(
+                    ["--apply-update", "--dir", str(self.install_dir)],
+                    gui_mode=True,
+                    entry_module="packwrx.runtime.uninstall_entry",
+                )
+                if rc == 0:
+                    self.title_lbl.setText("Update Complete")
+                    self.detail_lbl.setText(
+                        f"{self.manifest.app.effective_display_name} was updated cleanly."
+                    )
+                    self.progress_bar.setValue(100)
+                    self.update_btn.setVisible(False)
+                    self.skip_btn.setVisible(False)
+                    self.close_btn.setText("Close")
+                elif rc != 1223:
+                    QMessageBox.critical(self, "Update Failed", f"Elevated updater exited with code {rc}.")
+            except Exception as exc:
+                QMessageBox.critical(self, "Elevation Failed", str(exc))
+            return
+
+        self.update_btn.setEnabled(False)
+        self.skip_btn.setEnabled(False)
+        self.close_btn.setEnabled(False)
+        self.log_box.setVisible(True)
+        self.title_lbl.setText(f"Updating to v{self._status.latest_version}...")
+        self.progress_bar.setValue(5)
+
+        self._apply_worker = _ApplyUpdateWorker(self.install_dir, self._status)
+        self._apply_worker.progress.connect(self._on_progress)
+        self._apply_worker.log.connect(self.log_box.appendPlainText)
+        self._apply_worker.finished_result.connect(self._on_apply_finished)
+        self._apply_worker.start()
+
+    def _on_progress(self, pct: int, msg: str) -> None:
+        self.progress_bar.setValue(pct)
+        if msg:
+            self.detail_lbl.setText(msg)
+
+    def _on_apply_finished(self, ok: bool, msg: str) -> None:
+        self.close_btn.setEnabled(True)
+        self.close_btn.setText("Close")
+        if ok:
+            self.progress_bar.setValue(100)
+            self.title_lbl.setText("Update Complete")
+            self.detail_lbl.setText(msg)
+            self.update_btn.setVisible(False)
+            self.skip_btn.setVisible(False)
+        else:
+            self.title_lbl.setText("Update Failed")
+            self.detail_lbl.setText(msg)
+            self.update_btn.setEnabled(True)
+            self.skip_btn.setEnabled(True)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if (self._apply_worker is not None and self._apply_worker.isRunning()) or (
+            self._check_worker is not None and self._check_worker.isRunning()
+        ):
+            event.ignore()
+            return
+        super().closeEvent(event)
+
+
+def run_gui_updater(
+    manifest: PackWrxManifest,
+    bundle_dir: Path,
+    install_dir: Path,
+    initial_status: AppUpdateStatus | None = None,
+) -> int:
+    """Launch the themed PackWrx UpdateDialog for an installed application."""
+    app = QApplication.instance() or QApplication(sys.argv[:1])
+    dlg = UpdateDialog(manifest, bundle_dir, install_dir, initial_status=initial_status)
+    dlg.show()
+    return app.exec()

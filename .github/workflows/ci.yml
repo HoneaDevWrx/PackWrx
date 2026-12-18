@@ -69,6 +69,8 @@ jobs:
           Start-Sleep -Seconds 5
           if (Test-Path $target) { throw "Sample install directory was not cleanly removed: $target" }
 
+          if (-not (Get-ChildItem artifacts/PackWrx-Online-Setup-*.exe | Select-Object -First 1)) { throw "Missing PackWrx-Online-Setup-*.exe" }
+          if (-not (Get-ChildItem artifacts/PackWrx-*.7z | Select-Object -First 1)) { throw "Missing PackWrx-*.7z payload" }
           $selfExe = Get-ChildItem artifacts/PackWrx-Setup-*.exe | Select-Object -First 1 -ExpandProperty FullName
           $selfTarget = Join-Path $env:RUNNER_TEMP "packwrx-self-e2e"
           $ps = Start-Process -FilePath $selfExe -ArgumentList @('--silent', '--no-launch', '--no-add-to-path', '--dir', $selfTarget) -Wait -PassThru
@@ -91,6 +93,8 @@ jobs:
           "$TARGET/uninstall" --silent
           test ! -d "$TARGET"
 
+          test -x "$(ls artifacts/packwrx-online-installer-*.run | head -n 1)"
+          test -f "$(ls artifacts/packwrx-*.7z | head -n 1)"
           SELF_RUN="$(ls artifacts/packwrx-installer-*.run | head -n 1)"
           SELF_TARGET="${RUNNER_TEMP}/packwrx-self-e2e"
           "$SELF_RUN" --silent --no-launch --no-add-to-path --dir "$SELF_TARGET"
