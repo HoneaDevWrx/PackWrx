@@ -30,12 +30,12 @@ STARTER_MANIFEST = """{
     "version": "1.0.0",
     "publisher": "HoneaDevWrx",
     "publisher_url": "https://www.honeadevwrx.com",
-    "tagline": "Modern desktop application",
-    "description": "Installed cleanly with PackWrx.",
+    "tagline": "Short summary of what your application does",
+    "description": "Describe your application's core purpose and value for end users.",
     "highlights": [
-      "Supports Per-User and Global System (UAC / pkexec) installation",
-      "Clean Start Menu, Desktop & PATH integration",
-      "Built-in modern uninstaller and online updater"
+      "Highlight a flagship user-facing feature of your application",
+      "Describe a key workflow or supported platform capability",
+      "Optional: stays current with automatic updates"
     ]
   },
   "payload": {

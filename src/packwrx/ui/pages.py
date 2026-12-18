@@ -154,18 +154,11 @@ class WelcomePage(QWidget):
 
         layout.addStretch(1)
 
-        if manifest.install.allow_scope_selection:
-            scope_desc = "Per-User or System-Wide (Selectable)"
-        elif manifest.install.scope == "machine" or manifest.install.require_elevation:
-            scope_desc = "System-Wide (Admin/Root Required)"
-        else:
-            scope_desc = "Per-User (No Admin Required)"
-
-        mode_desc = f"Online ({manifest.online.provider})" if manifest.online.enabled else "Offline Bundle"
-        meta_lbl = QLabel(f"{manifest.app.copyright}  •  Scope: {scope_desc}  •  {mode_desc}")
-        meta_lbl.setObjectName("MutedLabel")
-        meta_lbl.setWordWrap(True)
-        layout.addWidget(meta_lbl)
+        if manifest.app.copyright:
+            meta_lbl = QLabel(manifest.app.copyright)
+            meta_lbl.setObjectName("MutedLabel")
+            meta_lbl.setWordWrap(True)
+            layout.addWidget(meta_lbl)
 
 
 class LicensePage(QWidget):

@@ -9,7 +9,7 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLabel
 
 from packwrx.engine.args import RuntimeArgs
 from packwrx.schema.manifest import PackWrxManifest
@@ -52,6 +52,13 @@ def test_wizard_renders_all_presets_offscreen(tmp_path: Path, preset: str) -> No
     app.processEvents()
 
     assert wizard.stack.count() >= 4
+    welcome_texts = [lbl.text() for lbl in wizard.welcome_page.findChildren(QLabel)]
+    assert "Fast" in welcome_texts
+    assert "Modern" in welcome_texts
+    combined_welcome = "\n".join(welcome_texts)
+    assert "Scope:" not in combined_welcome
+    assert "Offline Bundle" not in combined_welcome
+    assert "Online (" not in combined_welcome
     # Navigate forward to custom page and collect values
     for i in range(wizard.stack.count() - 2):
         wizard.stack.setCurrentIndex(i)

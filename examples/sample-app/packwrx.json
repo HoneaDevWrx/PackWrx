@@ -8,12 +8,12 @@
     "publisher": "HoneaDevWrx",
     "publisher_url": "https://www.honeadevwrx.com",
     "docs_url": "https://docs.honeadevwrx.com",
-    "tagline": "Modern developer application packaged with PackWrx",
-    "description": "Demonstrates themes, custom JSON pages, dependency checks, and Python install hooks.",
+    "tagline": "Sample desktop developer utility",
+    "description": "Example application demonstrating product-focused overview copy, themes, custom preferences, and automatic updates.",
     "highlights": [
-      "Zero-UAC per-user installation",
-      "LZMA2 7-Zip compressed single-file bundle",
-      "Customizable wizard pages & Python hooks"
+      "Fast local workspace management and project templates",
+      "Configurable user profiles and startup preferences",
+      "Cross-platform support for Windows and Linux with automatic updates"
     ],
     "license_file": "LICENSE.txt"
   },
