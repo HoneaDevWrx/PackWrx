@@ -324,7 +324,7 @@ def test_version_info_escapes_special_characters(tmp_path: Path) -> None:
     exec(compile(src, str(out), "exec"), ns)
 
 
-def test_archive_hardening_7z_dirs_con_trailing_space_tar_dotslash_and_bundle_resolve(tmp_path: Path) -> None:
+def test_archive_hardening_7z_dirs_con_trailing_space_tar_dotslash_and_bundle_resolve(tmp_path: Path, monkeypatch) -> None:
     import sys
     from packwrx.engine.security import resolve_bundle_file
 
@@ -332,10 +332,24 @@ def test_archive_hardening_7z_dirs_con_trailing_space_tar_dotslash_and_bundle_re
     with pytest.raises(ValueError, match="reserved"):
         safe_subpath(tmp_path, "CON .txt")
 
-    # 2. Windows WINDIR subdirectory rejection
+    # 2. Windows WINDIR subdirectory rejection (including simulated POSIX cross-platform check)
     win_dir = os.environ.get("WINDIR") or os.environ.get("SYSTEMROOT") or "C:\\Windows"
     with pytest.raises(ValueError):
         validate_safe_install_dir(Path(win_dir) / "Temp" / "bad", platform_name="windows")
+
+    import types
+    import packwrx.engine.security as sec_mod
+
+    with monkeypatch.context() as m:
+        m.setattr(sec_mod, "os", types.SimpleNamespace(name="posix", environ={}))
+        with pytest.raises(ValueError):
+            validate_safe_install_dir("C:\\Windows/Temp/bad", platform_name="windows")
+        with pytest.raises(ValueError):
+            validate_safe_install_dir("C:\\", platform_name="windows")
+        with pytest.raises(ValueError):
+            validate_safe_install_dir("C:\\Program Files", platform_name="windows")
+        assert validate_safe_install_dir("C:\\Apps\\MyApp", platform_name="windows") == Path("C:\\Apps\\MyApp")
+        assert validate_safe_install_dir(tmp_path / "MyApp", platform_name="windows") == (tmp_path / "MyApp").resolve()
 
     # 3. Tar leading ./ stripping preserves valid file extraction without rejecting empty '.'
     tar_path = tmp_path / "dotslash.tar.gz"
@@ -356,8 +370,6 @@ def test_archive_hardening_7z_dirs_con_trailing_space_tar_dotslash_and_bundle_re
     (tmp_path / "outside.txt").write_text("nope", encoding="utf-8")
     assert resolve_bundle_file(bundle, "assets/logo.png") == logo
     # Even outside non-frozen mode, relative ../ outside bundle is rejected when frozen
-    import packwrx.engine.security as sec_mod
-
     orig_frozen = getattr(sys, "frozen", False)
     try:
         sys.frozen = True  # type: ignore[attr-defined]

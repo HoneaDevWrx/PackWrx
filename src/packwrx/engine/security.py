@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import hmac
 import json
+import ntpath
 import os
 import re
 import secrets
@@ -49,6 +50,15 @@ _SENSITIVE_QUERY_PARAMS = (
 _BUNDLE_OBFUSCATION_PEPPER = b"PackWrx-Bundle-Seal-v1::HoneaDevWrx"
 
 
+def _norm_windows_path(value: str | Path) -> str:
+    text = str(value).strip().replace("/", "\\")
+    norm = ntpath.normpath(text)
+    drive, tail = ntpath.splitdrive(norm)
+    if drive and tail in ("", "\\"):
+        return (drive + "\\").lower()
+    return norm.rstrip("\\").lower()
+
+
 def validate_safe_install_dir(path: str | Path, platform_name: str | None = None) -> Path:
     """Validate that an install directory is an explicit, non-destructive dedicated path."""
     raw = str(path).strip()
@@ -56,35 +66,54 @@ def validate_safe_install_dir(path: str | Path, platform_name: str | None = None
         raise ValueError("Install directory path is empty or contains invalid characters.")
 
     plat = platform_name or ("windows" if os.name == "nt" else "linux")
-    candidate = Path(raw).expanduser()
-    resolved = candidate.resolve()
-
-    if resolved == resolved.parent:
-        raise ValueError(f"Refusing filesystem root as install directory: {resolved}")
-
-    norm_str = str(resolved).rstrip("\\/").lower()
 
     if plat == "windows":
+        win_raw = raw.replace("/", "\\")
+        drive, _ = ntpath.splitdrive(win_raw)
+        is_win_abs = bool(drive) or win_raw.startswith("\\\\")
+        if os.name == "nt" or not is_win_abs:
+            candidate = Path(raw).expanduser()
+            resolved = candidate.resolve()
+            if resolved == resolved.parent:
+                raise ValueError(f"Refusing filesystem root as install directory: {resolved}")
+            norm_str = _norm_windows_path(resolved)
+        else:
+            norm_str = _norm_windows_path(win_raw)
+            d, t = ntpath.splitdrive(norm_str)
+            if (d and t in ("", "\\")) or norm_str in ("\\", ""):
+                raise ValueError(f"Refusing filesystem root as install directory: {raw}")
+            resolved = Path(raw)
+
         forbidden = {
-            "c:\\windows",
-            "c:\\windows\\system32",
-            "c:\\program files",
-            "c:\\program files (x86)",
-            "c:\\users",
-            "c:\\programdata",
+            _norm_windows_path(p)
+            for p in (
+                "C:\\Windows",
+                "C:\\Windows\\System32",
+                "C:\\Program Files",
+                "C:\\Program Files (x86)",
+                "C:\\Users",
+                "C:\\ProgramData",
+            )
         }
         for env_var in ("SYSTEMROOT", "WINDIR", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA", "USERPROFILE", "LOCALAPPDATA", "APPDATA"):
             val = os.environ.get(env_var)
             if val:
-                forbidden.add(str(Path(val).resolve()).rstrip("\\/").lower())
-        forbidden.add(str(Path.home().resolve()).rstrip("\\/").lower())
-        sys_roots = [
-            str(Path(os.environ.get(v) or d).resolve()).rstrip("\\/").lower()
-            for v, d in (("SYSTEMROOT", "C:\\Windows"), ("WINDIR", "C:\\Windows"))
-        ]
+                forbidden.add(_norm_windows_path(Path(val).resolve() if os.name == "nt" else val))
+        forbidden.add(_norm_windows_path(Path.home().resolve()))
+        sys_roots = {"c:\\windows"}
+        for v, d in (("SYSTEMROOT", "C:\\Windows"), ("WINDIR", "C:\\Windows")):
+            val = os.environ.get(v) or d
+            sys_roots.add(_norm_windows_path(Path(val).resolve() if os.name == "nt" else val))
         if norm_str in forbidden or any(norm_str.startswith(sr + "\\") for sr in sys_roots):
             raise ValueError(f"Refusing system or user root directory as install destination: {resolved}")
     else:
+        candidate = Path(raw).expanduser()
+        resolved = candidate.resolve()
+
+        if resolved == resolved.parent:
+            raise ValueError(f"Refusing filesystem root as install directory: {resolved}")
+
+        norm_str = str(resolved).rstrip("\\/").lower()
         forbidden = {
             "/",
             "/bin",

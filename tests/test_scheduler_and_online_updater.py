@@ -439,6 +439,25 @@ def test_scheduler_user_task_xml_and_linux_timer_cron(tmp_path: Path, monkeypatc
     assert root.find(".//t:Principal/t:UserId", ns) is not None
     assert root.find(".//t:Triggers/t:LogonTrigger", ns) is not None
 
+    # Simulated Linux CI env (USERNAME/USERDOMAIN unset, USER="runner") still emits <UserId>
+    with monkeypatch.context() as m:
+        m.delenv("USERNAME", raising=False)
+        m.delenv("USERDOMAIN", raising=False)
+        m.setenv("USER", "runner")
+        xml_linux_env = build_windows_task_xml(
+            exe_path=tmp_path / "uninstall.exe",
+            arguments="--check-updates --scheduled",
+            interval_hours=12,
+            check_on_logon=True,
+            scope="user",
+            auto_mode="notify",
+        )
+        root_linux = ET.fromstring(xml_linux_env)
+        principal_uid = root_linux.find(".//t:Principal/t:UserId", ns)
+        logon_uid = root_linux.find(".//t:Triggers/t:LogonTrigger/t:UserId", ns)
+        assert principal_uid is not None and principal_uid.text == "runner"
+        assert logon_uid is not None and logon_uid.text == "runner"
+
     # Linux cron >= 24h uses day step without ValueError, and systemd emits OnActiveSec + timers.target
     fake_home = tmp_path / "home"
     fake_home.mkdir()

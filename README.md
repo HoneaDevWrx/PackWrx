@@ -56,11 +56,74 @@ packwrx build ./my-app/packwrx.json --version 2026.12.16-1 --online --allow-scop
 
 ---
 
+## Local Development Setup, Running & Testing
+
+### Prerequisites
+- **Python `>=3.11`** (CI tests Python 3.12+; Windows packaging works cleanly in a dedicated `.venv`)
+- **Linux headless/GUI test libraries (Ubuntu/Debian):** `libxcb-cursor0 libxkbcommon0 libegl1 libgl1 xvfb`
+
+### How to Build & Test
+```powershell
+# Windows PowerShell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -e ".[dev,sftp]"
+
+# Run the full pytest suite (use offscreen Qt on headless hosts)
+$env:QT_QPA_PLATFORM = "offscreen"
+.\.venv\Scripts\python.exe -m pytest -v
+```
+```bash
+# Linux / macOS
+python3 -m venv .venv
+.venv/bin/python -m pip install --upgrade pip
+.venv/bin/python -m pip install -e ".[dev,sftp]"
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -v
+```
+
+### How to Run PackWrx CLI
+```powershell
+# Check CLI version and environment health
+.\.venv\Scripts\python.exe -m packwrx --version
+.\.venv\Scripts\python.exe -m packwrx doctor
+
+# Initialize, validate, and live-preview a manifest wizard (without installing)
+.\.venv\Scripts\python.exe -m packwrx init ./my-app
+.\.venv\Scripts\python.exe -m packwrx validate ./my-app/packwrx.json
+.\.venv\Scripts\python.exe -m packwrx preview ./my-app/packwrx.json
+```
+
+### Exporting Packages for Installer Testing
+```powershell
+# Export PackWrx Windows Online & Offline self-installers + internal .7z payload
+pwsh -ExecutionPolicy Bypass -File .\scripts\publish-windows.ps1 -Version 2026.12.17-1
+
+# Build an offline or thin online installer for any consumer manifest
+.\.venv\Scripts\python.exe -m packwrx archive ./publish ./artifacts/MyApp-2026.12.17-1-win-x64.7z --format 7z
+.\.venv\Scripts\python.exe -m packwrx build ./my-app/packwrx.json --version 2026.12.17-1 --archive ./artifacts/MyApp-2026.12.17-1-win-x64.7z --output-dir ./artifacts
+.\.venv\Scripts\python.exe -m packwrx build ./my-app/packwrx.json --version 2026.12.17-1 --online --allow-scope-selection --output-dir ./artifacts
+
+# Generate latest.json with SHA-256 digests for online hosting
+.\.venv\Scripts\python.exe -m packwrx repo-manifest ./artifacts --version 2026.12.17-1 --base-url https://cdn.example.com/myapp
+
+# Silent install & uninstall smoke test (Windows)
+Start-Process -FilePath .\artifacts\PackWrx-Setup-2026.12.17-1-win-x64.exe -ArgumentList @('--silent','--no-launch','--no-add-to-path','--dir',"$env:TEMP\packwrx-smoke") -Wait
+Start-Process -FilePath "$env:TEMP\packwrx-smoke\uninstall.exe" -ArgumentList @('--silent') -Wait
+```
+```bash
+# Export PackWrx Linux Online & Offline self-installers (.run + .7z)
+bash ./scripts/publish-linux.sh 2026.12.17-1 linux-x64
+```
+> **Consumer App Tip:** When building installers from `CMakeVis`, `PkgMan`, or `VibeGalaxy` on Windows, set `$env:PACKWRX_PYTHON = 'D:\dev\jhonea\PackWrx\.venv\Scripts\python.exe'` so packaging scripts always use this PySide6-equipped environment.
+
+---
+
 ## Documentation
 
 - [Architecture](docs/ARCHITECTURE.md)
 - [JSON Manifest Schema](docs/MANIFEST_SCHEMA.md)
 - [Python Hooks & Custom Pages](docs/HOOKS_AND_CUSTOM_PAGES.md)
+- **Developer Reference (`DevDocs`):** [HoneaDevWrx/DevDocs — PackWrx](https://github.com/HoneaDevWrx/DevDocs/tree/main/PackWrx) · [DevDocs Repository](https://github.com/HoneaDevWrx/DevDocs)
 
 ---
 

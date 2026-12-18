@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import getpass
 import os
 import re
 import shlex
@@ -70,8 +71,13 @@ def build_windows_task_xml(
     </Principal>
   </Principals>"""
     else:
-        cur_domain = os.environ.get("USERDOMAIN", "")
-        cur_user = os.environ.get("USERNAME", "")
+        cur_domain = os.environ.get("USERDOMAIN", "").strip()
+        cur_user = (os.environ.get("USERNAME") or os.environ.get("USER") or "").strip()
+        if not cur_user:
+            try:
+                cur_user = getpass.getuser().strip()
+            except Exception:
+                cur_user = ""
         uid_val = f"{cur_domain}\\{cur_user}" if (cur_domain and cur_user) else cur_user
         uid_xml = f"\n      <UserId>{xml_escape(uid_val)}</UserId>" if uid_val else ""
         if check_on_logon and uid_val:

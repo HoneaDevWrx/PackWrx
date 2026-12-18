@@ -3,9 +3,27 @@ name: PackWrx CI
 on:
   push:
     branches: [ main ]
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
+      - 'LICENSE'
   pull_request:
     branches: [ main ]
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
+      - 'LICENSE'
   workflow_dispatch:
+    inputs:
+      build_self_installers:
+        description: 'Also build & E2E smoke-test PackWrx Online/Offline self-installers'
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test-and-bundle:
@@ -38,23 +56,14 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: pytest -v
 
-      - name: Build & verify sample + PackWrx self-installer
+      - name: Build & verify sample installer (Windows)
         shell: pwsh
         if: runner.os == 'Windows'
         run: |
           packwrx build examples/sample-app/packwrx.json --output-dir artifacts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pwsh -ExecutionPolicy Bypass -File scripts/publish-windows.ps1 -Version 1.0.0
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build & verify sample + PackWrx self-installer (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          packwrx build examples/sample-app/packwrx.json --output-dir artifacts
-          chmod +x scripts/publish-linux.sh
-          bash scripts/publish-linux.sh 1.0.0 linux-x64
-
-      - name: Test silent install & uninstall (Windows)
+      - name: Test sample silent install & uninstall (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -69,6 +78,12 @@ jobs:
           Start-Sleep -Seconds 5
           if (Test-Path $target) { throw "Sample install directory was not cleanly removed: $target" }
 
+      - name: Build & E2E verify PackWrx self-installer (Windows, dispatch only)
+        if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.build_self_installers != false
+        shell: pwsh
+        run: |
+          pwsh -ExecutionPolicy Bypass -File scripts/publish-windows.ps1 -Version 1.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Get-ChildItem artifacts/PackWrx-Online-Setup-*.exe | Select-Object -First 1)) { throw "Missing PackWrx-Online-Setup-*.exe" }
           if (-not (Get-ChildItem artifacts/PackWrx-*.7z | Select-Object -First 1)) { throw "Missing PackWrx-*.7z payload" }
           $selfExe = Get-ChildItem artifacts/PackWrx-Setup-*.exe | Select-Object -First 1 -ExpandProperty FullName
@@ -82,7 +97,12 @@ jobs:
           Start-Sleep -Seconds 5
           if (Test-Path $selfTarget) { throw "Self install directory was not cleanly removed: $selfTarget" }
 
-      - name: Test silent install & uninstall (Linux)
+      - name: Build & verify sample installer (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          packwrx build examples/sample-app/packwrx.json --output-dir artifacts
+
+      - name: Test sample silent install & uninstall (Linux)
         if: runner.os == 'Linux'
         run: |
           RUN_BIN="$(ls artifacts/sampleapp-installer-*.run | head -n 1)"
@@ -93,6 +113,11 @@ jobs:
           "$TARGET/uninstall" --silent
           test ! -d "$TARGET"
 
+      - name: Build & E2E verify PackWrx self-installer (Linux, dispatch only)
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.build_self_installers != false
+        run: |
+          chmod +x scripts/publish-linux.sh
+          bash scripts/publish-linux.sh 1.0.0 linux-x64
           test -x "$(ls artifacts/packwrx-online-installer-*.run | head -n 1)"
           test -f "$(ls artifacts/packwrx-*.7z | head -n 1)"
           SELF_RUN="$(ls artifacts/packwrx-installer-*.run | head -n 1)"
