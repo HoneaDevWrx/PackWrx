@@ -18,6 +18,14 @@ from packwrx.engine.scheduler import register_update_scheduler
 from packwrx.schema.manifest import PackWrxManifest
 
 
+class _FakeOs:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def __getattr__(self, attr: str):
+        return getattr(os, attr)
+
+
 def _make_manifest(app_id: str = "com.test.p4", name: str = "TestP4") -> PackWrxManifest:
     return PackWrxManifest.model_validate(
         {
@@ -144,8 +152,12 @@ def test_windows_cli_only_creates_updater_and_uninstaller_shortcuts(tmp_path: Pa
         log=lambda _m: None,
     )
     with (
-        patch("packwrx.engine.installer.os.name", "nt"),
-        patch.dict(os.environ, {"APPDATA": str(tmp_path / "appdata")}, clear=False),
+        patch("packwrx.engine.installer.os", _FakeOs("nt")),
+        patch.dict(
+            os.environ,
+            {"APPDATA": str(tmp_path / "appdata"), "USERPROFILE": str(tmp_path)},
+            clear=False,
+        ),
         patch("packwrx.engine.installer.create_windows_shortcut", side_effect=fake_shortcut),
         patch("packwrx.engine.installer.register_windows_uninstall", return_value="HKCU\\Test"),
     ):
@@ -294,11 +306,16 @@ def test_pass5_windows_upgrade_and_rollback_preserve_scheduled_task(tmp_path: Pa
     ).save(inst)
 
     deleted_tasks: list[list[str]] = []
-    monkeypatch.setattr("packwrx.engine.scheduler.os.name", "nt")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr("packwrx.engine.scheduler.os", _FakeOs("nt"))
     monkeypatch.setattr(
         "packwrx.engine.scheduler.subprocess.run",
         lambda cmd, **_kw: deleted_tasks.append(list(cmd)),
     )
+    monkeypatch.setattr("packwrx.engine.installer.register_windows_uninstall", lambda **_kw: "")
+    monkeypatch.setattr("packwrx.engine.installer.unregister_windows_uninstall", lambda _key: None)
     existing = detect_existing_installations(manifest, target_dir=inst, platform_name="windows")
     InstallEngine(manifest, bundle).run_install(
         InstallContext(
@@ -471,9 +488,12 @@ def test_pass5_frozen_windows_uninstall_external_exe_removes_empty_dir(tmp_path:
     ext_exe.parent.mkdir()
     ext_exe.write_bytes(b"mz")
     manifest = _make_manifest(app_id="com.test.p5extuninst", name="P5ExtUninst")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setattr("packwrx.engine.installer.sys.frozen", True, raising=False)
     monkeypatch.setattr("packwrx.engine.installer.sys.executable", str(ext_exe))
-    monkeypatch.setattr("packwrx.engine.installer.os.name", "nt")
+    monkeypatch.setattr("packwrx.engine.installer.os", _FakeOs("nt"))
+    monkeypatch.setattr("packwrx.engine.installer.unregister_windows_uninstall", lambda _key: None)
     UninstallEngine(manifest, tmp_path, inst).run_uninstall(
         InstallContext(manifest=manifest, bundle_dir=tmp_path, install_dir=inst, is_silent=True, platform="windows")
     )
@@ -502,29 +522,46 @@ def test_pass5_scheduler_xdg_autostart_uses_double_quote_escaping(tmp_path: Path
     assert "'" not in content.split("Exec=", 1)[1].splitlines()[0]
 
 
-def test_pass5_neuralstudio_hooks_reads_bom_install_profile(tmp_path: Path) -> None:
-    import importlib.util
-    from packwrx.engine.hooks import InstallContext
+def test_pass5_hooks_loader_supports_utf8_bom_profile_preserve(tmp_path: Path) -> None:
+    import json
+    from packwrx.engine.hooks import InstallContext, load_hooks
 
-    hook_path = Path(r"D:\dev\jhonea\NeuralStudio\installer\hooks\neuralstudio_hooks.py")
-    spec = importlib.util.spec_from_file_location("ns_hooks_p5", hook_path)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    hooks = mod.NeuralStudioHooks()
+    bundle = tmp_path / "bundle"
+    hooks_dir = bundle / "hooks"
+    hooks_dir.mkdir(parents=True)
+    hook_file = hooks_dir / "sample_bom_hooks.py"
+    hook_file.write_text(
+        "import json\n"
+        "from pathlib import Path\n"
+        "from packwrx.engine.hooks import PackWrxHooks\n"
+        "class SampleBomHooks(PackWrxHooks):\n"
+        "    def after_extract(self, ctx):\n"
+        "        profile_path = Path(ctx.install_dir) / 'install-profile.json'\n"
+        "        data = json.loads(profile_path.read_text(encoding='utf-8-sig'))\n"
+        "        profile_path.write_text(json.dumps(data), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+
+    manifest = PackWrxManifest.model_validate(
+        {
+            "app": {"id": "com.test.p5bom", "name": "P5Bom", "version": "1.0.0", "publisher": "Test"},
+            "payload": {"main_executable": "app.exe"},
+            "hooks": {"script": "hooks/sample_bom_hooks.py"},
+        }
+    )
+    hooks, _mod = load_hooks(manifest, bundle)
 
     inst = tmp_path / "inst"
     inst.mkdir()
     (inst / "install-profile.json").write_bytes(b'\xef\xbb\xbf{"defaultAirgap": false}')
     ctx = InstallContext(
-        manifest=_make_manifest(),
-        bundle_dir=tmp_path,
+        manifest=manifest,
+        bundle_dir=bundle,
         install_dir=inst,
         custom_values={},
         is_silent=True,
         platform="windows",
     )
     hooks.after_extract(ctx)
-    import json
     updated = json.loads((inst / "install-profile.json").read_text(encoding="utf-8"))
     assert updated["defaultAirgap"] is False

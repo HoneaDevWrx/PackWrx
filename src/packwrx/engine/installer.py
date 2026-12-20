@@ -1337,7 +1337,7 @@ class InstallEngine:
                 )
             else:
                 start_menu_root = (
-                    Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming")))
+                    Path(os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming"))
                     / "Microsoft"
                     / "Windows"
                     / "Start Menu"
@@ -1379,7 +1379,7 @@ class InstallEngine:
             if scope == "machine":
                 desktop_dir = Path(os.environ.get("PUBLIC") or "C:\\Users\\Public") / "Desktop"
             else:
-                desktop_dir = Path(os.environ.get("USERPROFILE", str(Path.home()))) / "Desktop"
+                desktop_dir = Path(os.environ.get("USERPROFILE") or str(Path.home())) / "Desktop"
             dlnk = create_windows_shortcut(
                 desktop_dir / f"{manifest.app.effective_display_name}.lnk",
                 main_exe,
