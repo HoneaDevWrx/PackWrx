@@ -228,10 +228,12 @@ def add_windows_path(entries: list[Path], scope: str = "user") -> list[str]:
         for entry in entries:
             s = str(entry)
             norm = s.rstrip("\\/").lower()
-            if norm and norm not in existing_norm:
+            if not norm:
+                continue
+            added.append(s)
+            if norm not in existing_norm:
                 parts.append(s)
                 existing_norm.add(norm)
-                added.append(s)
                 changed = True
         if changed:
             winreg.SetValueEx(
@@ -242,7 +244,7 @@ def add_windows_path(entries: list[Path], scope: str = "user") -> list[str]:
                 ";".join(parts),
             )
 
-    if added:
+    if changed:
         _broadcast_windows_env_change()
     return added
 
@@ -395,6 +397,30 @@ def cleanup_legacy_inno_files(install_dir: Path, log_cb=None) -> None:
                 pass
 
 
+def _escape_desktop_exec_arg(value: str, *, posix: bool = True) -> str:
+    """Escape a single argument per FreeDesktop Desktop Entry Spec Exec= rules."""
+    if posix:
+        escaped = (
+            value.replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("`", "\\`")
+            .replace("$", "\\$")
+            .replace("%", "%%")
+        )
+        specials = (" ", "\t", "\n", '"', "'", "\\", ">", "<", "~", "|", "&", ";", "$", "*", "?", "#", "(", ")", "`")
+    else:
+        escaped = (
+            value.replace('"', '\\"')
+            .replace("`", "\\`")
+            .replace("$", "\\$")
+            .replace("%", "%%")
+        )
+        specials = (" ", "\t", "\n", '"', "'", ">", "<", "~", "|", "&", ";", "$", "*", "?", "#", "(", ")", "`")
+    if any(ch in value for ch in specials):
+        return f'"{escaped}"'
+    return escaped
+
+
 def _sanitize_desktop_value(value: str) -> str:
     return value.replace("\r", " ").replace("\n", " ").strip()
 
@@ -429,6 +455,7 @@ def install_linux_desktop_integration(
         apps_dir = Path.home() / ".local" / "share" / "applications"
 
     bin_dir.mkdir(parents=True, exist_ok=True)
+    link_by_target: dict[str, Path] = {}
     for link in manifest.install.linux_bin_symlinks:
         target = install_dir / link.target
         if target.exists():
@@ -438,6 +465,7 @@ def install_linux_desktop_integration(
                 link_path.unlink()
             link_path.symlink_to(target)
             symlinks.append(str(link_path))
+            link_by_target[str(target.resolve(strict=False))] = link_path
             if log_cb:
                 log_cb(f"Created symlink {link_path} -> {target}")
 
@@ -447,14 +475,15 @@ def install_linux_desktop_integration(
         os.chmod(main_linux_path, (main_linux_path.stat().st_mode) | 0o755)
 
     icon_name = manifest.app.id
-    if icon_source and icon_source.is_file():
+    if main_linux_path.is_file() and icon_source and icon_source.is_file():
         ext = icon_source.suffix.lower()
         if ext == ".svg":
             icon_dest_dir = icons_base / "scalable" / "apps"
             icon_dest = icon_dest_dir / f"{icon_name}.svg"
         elif ext in (".png", ".jpg", ".jpeg"):
             icon_dest_dir = icons_base / "256x256" / "apps"
-            icon_dest = icon_dest_dir / f"{icon_name}.png"
+            target_ext = ".jpg" if ext in (".jpg", ".jpeg") else ".png"
+            icon_dest = icon_dest_dir / f"{icon_name}{target_ext}"
         else:
             icon_dest_dir = None
             icon_dest = None
@@ -465,18 +494,13 @@ def install_linux_desktop_integration(
             icon_file_str = str(icon_dest)
             icon_name = icon_dest.stem
 
-    if manifest.install.shortcuts.linux_desktop_entry and manifest.app.app_type == "gui":
+    if manifest.install.shortcuts.linux_desktop_entry and manifest.app.app_type == "gui" and main_linux_path.is_file():
         de = manifest.install.shortcuts.desktop_entry
         desktop_id = Path(de.desktop_id or manifest.app.id).name
         apps_dir.mkdir(parents=True, exist_ok=True)
         desktop_path = apps_dir / f"{desktop_id}.desktop"
-        exec_target = (
-            bin_dir / Path(manifest.install.linux_bin_symlinks[0].name).name
-            if manifest.install.linux_bin_symlinks
-            else main_linux_path
-        )
-        exec_str = f'"{exec_target}"' if " " in str(exec_target) else str(exec_target)
-        exec_cmd = f"{exec_str} %F"
+        exec_target = link_by_target.get(str(main_linux_path.resolve(strict=False)), main_linux_path)
+        exec_cmd = f"{_escape_desktop_exec_arg(str(exec_target), posix=(os.name != 'nt'))} %F"
         categories = ";".join(_sanitize_desktop_value(c) for c in de.categories if c.strip())
         if categories:
             categories += ";"
@@ -502,8 +526,11 @@ def install_linux_desktop_integration(
 
     if add_to_path:
         subdirs = manifest.install.add_to_path.subdirs
-        targets = [install_dir / s for s in subdirs] if subdirs else [install_dir]
-        if scope == "machine":
+        if subdirs:
+            targets = [install_dir / s for s in subdirs if (install_dir / s).is_dir()]
+        else:
+            targets = [install_dir] if install_dir.is_dir() else []
+        if scope == "machine" and targets:
             base = root_prefix if root_prefix is not None else Path("/")
             profile_d = base / "etc" / "profile.d"
             profile_d.mkdir(parents=True, exist_ok=True)
@@ -517,27 +544,39 @@ def install_linux_desktop_integration(
             )
             os.chmod(profile_script, 0o644)
             path_entries.append(str(profile_script))
-        else:
+        elif scope != "machine" and (targets or symlinks):
             profile = Path.home() / ".profile"
             begin_m, end_m = _profile_block_markers(manifest.app.id)
-            path_items = [str(bin_dir), *(str(t) for t in targets if t.resolve() != bin_dir.resolve())]
+            path_items: list[str] = []
+            if symlinks:
+                path_items.append(str(bin_dir))
+            path_items.extend(str(t) for t in targets if t.resolve() != bin_dir.resolve())
             export_lines = "\n".join(f"export PATH={shlex.quote(p)}:\"$PATH\"" for p in path_items)
+            new_block = f"{begin_m}\n{export_lines}\n{end_m}\n"
             existing = profile.read_text(encoding="utf-8") if profile.is_file() else ""
-            if begin_m not in existing:
+            b_idx = existing.find(begin_m)
+            e_idx = existing.find(end_m, b_idx) if b_idx != -1 else -1
+            if b_idx != -1 and e_idx != -1:
+                e_end = e_idx + len(end_m)
+                if e_end < len(existing) and existing[e_end : e_end + 1] == "\n":
+                    e_end += 1
+                updated = existing[:b_idx] + new_block + existing[e_end:]
+                profile.write_text(updated, encoding="utf-8")
+            else:
                 with profile.open("a", encoding="utf-8") as f:
                     if existing and not existing.endswith("\n"):
                         f.write("\n")
-                    f.write(f"\n{begin_m}\n{export_lines}\n{end_m}\n")
+                    f.write(f"\n{new_block}")
             path_entries.extend(path_items)
 
     if sys.platform == "linux":
-        for tool, arg in [
-            ("update-desktop-database", str(apps_dir)),
-            ("gtk-update-icon-cache", str(icons_base)),
+        for cmd_parts in [
+            ["update-desktop-database", str(apps_dir)],
+            ["gtk-update-icon-cache", "-f", "-t", str(icons_base)],
         ]:
-            exe = shutil.which(tool)
+            exe = shutil.which(cmd_parts[0])
             if exe:
-                subprocess.run([exe, arg], capture_output=True, check=False)
+                subprocess.run([exe, *cmd_parts[1:]], capture_output=True, check=False)
 
     return symlinks, path_entries, desktop_file_str, icon_file_str
 
@@ -546,6 +585,8 @@ def remove_linux_path_integration(
     app_id: str,
     profile_files: list[str] | tuple[str, ...] = (),
     scope: str = "user",
+    *,
+    remove_user_profile_block: bool = True,
 ) -> None:
     """Remove PackWrx-managed ~/.profile marker block or /etc/profile.d scripts for an app."""
     for pf in profile_files:
@@ -558,7 +599,7 @@ def remove_linux_path_integration(
             except OSError:
                 pass
 
-    if scope == "user":
+    if scope == "user" and remove_user_profile_block:
         profile = Path.home() / ".profile"
         if profile.is_file():
             try:

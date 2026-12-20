@@ -143,6 +143,55 @@ def test_elevation_loop_guard_and_handoff_state(tmp_path: Path) -> None:
     with pytest.raises(PermissionError, match="already attempted"):
         relaunch_elevated(["--elevated-relaunch"], gui_mode=False)
 
+
+def test_linux_desktop_entry_matches_gui_target_and_skips_when_absent(tmp_path: Path) -> None:
+    root_prefix = tmp_path / "sysroot"
+    install_dir = tmp_path / "opt" / "dualapp"
+    (install_dir / "cli").mkdir(parents=True)
+    (install_dir / "studio").mkdir(parents=True)
+    (install_dir / "cli" / "dual").write_text("cli", encoding="utf-8")
+    (install_dir / "studio" / "DualApp.Linux").write_text("gui", encoding="utf-8")
+
+    manifest = PackWrxManifest.model_validate(
+        {
+            "app": {"id": "com.example.dual", "name": "DualApp", "version": "1.0.0", "app_type": "gui"},
+            "payload": {"main_executable": "studio/DualApp.exe", "linux_executable": "studio/DualApp.Linux"},
+            "install": {
+                "linux_bin_symlinks": [
+                    {"name": "dual", "target": "cli/dual"},
+                    {"name": "dual-studio", "target": "studio/DualApp.Linux"},
+                ]
+            },
+        }
+    )
+
+    _, _, desktop_file, _ = install_linux_desktop_integration(
+        manifest=manifest,
+        install_dir=install_dir,
+        icon_source=None,
+        add_to_path=False,
+        scope="machine",
+        root_prefix=root_prefix,
+    )
+    assert desktop_file
+    content = Path(desktop_file).read_text(encoding="utf-8")
+    assert "dual-studio %F" in content
+    assert "/dual %F" not in content and "\\dual %F" not in content
+
+    # Headless CLI-only install (no studio/DualApp.Linux) must not emit a .desktop entry
+    headless_dir = tmp_path / "opt" / "headless"
+    (headless_dir / "cli").mkdir(parents=True)
+    (headless_dir / "cli" / "dual").write_text("cli", encoding="utf-8")
+    _, _, no_desktop, _ = install_linux_desktop_integration(
+        manifest=manifest,
+        install_dir=headless_dir,
+        icon_source=None,
+        add_to_path=False,
+        scope="machine",
+        root_prefix=tmp_path / "sysroot2",
+    )
+    assert no_desktop == ""
+
     handoff = write_handoff_state({"scope": "machine", "install_dir": str(tmp_path)}, app_id="com.example.h")
     assert handoff.is_file()
     loaded = consume_handoff_state(handoff, app_id="com.example.h")

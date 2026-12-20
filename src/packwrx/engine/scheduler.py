@@ -189,9 +189,41 @@ def register_update_scheduler(
         finally:
             tmp_path.unlink(missing_ok=True)
 
-    # Linux: systemd user/system timer with cron fallback
+    # Linux: systemd user/system timer with cron fallback; machine+notify uses XDG autostart
+    # so desktop notifications run inside each signed-in user's graphical session.
     unit_base = _linux_unit_base_name(manifest)
     created_files: list[str] = []
+    if scope == "machine" and getattr(auto_cfg, "mode", "notify") == "notify":
+        from packwrx.engine.os_integration import _escape_desktop_exec_arg, _sanitize_desktop_value
+
+        base = linux_root_prefix if linux_root_prefix is not None else Path("/")
+        autostart_dir = base / "etc" / "xdg" / "autostart"
+        autostart_dir.mkdir(parents=True, exist_ok=True)
+        desktop_path = autostart_dir / f"{unit_base}.desktop"
+        exec_cmd = " ".join(
+            _escape_desktop_exec_arg(str(p), posix=(os.name != "nt")) for p in [updater_path, *args_parts]
+        )
+        safe_name = _sanitize_desktop_value(manifest.app.effective_display_name)
+        desktop_text = "\n".join(
+            [
+                "[Desktop Entry]",
+                "Type=Application",
+                f"Name={safe_name} Update Notifier",
+                f"Exec={_sanitize_desktop_value(exec_cmd)}",
+                "Terminal=false",
+                "NoDisplay=true",
+                "X-GNOME-Autostart-enabled=true",
+                "",
+            ]
+        )
+        desktop_path.write_text(desktop_text, encoding="utf-8")
+        if os.name != "nt":
+            os.chmod(desktop_path, 0o644)
+        created_files.append(str(desktop_path))
+        if log_cb:
+            log_cb(f"Registered Linux XDG autostart update notifier: {desktop_path}")
+        return unit_base, created_files
+
     if scope == "machine":
         base = linux_root_prefix if linux_root_prefix is not None else Path("/")
         unit_dir = base / "etc" / "systemd" / "system"
@@ -295,12 +327,15 @@ def unregister_update_scheduler(
     scope: str = "user",
     platform_name: str | None = None,
     log_cb=None,
+    *,
+    allow_windows_fallback: bool = True,
+    remove_user_cron: bool = True,
 ) -> None:
     """Remove periodic OS-native update task / systemd timer / cron entry."""
     plat = platform_name or ("windows" if os.name == "nt" else "linux")
 
     if plat == "windows":
-        tn = task_name or windows_task_name(app_id)
+        tn = task_name or (windows_task_name(app_id) if allow_windows_fallback else "")
         if os.name == "nt" and tn:
             subprocess.run(
                 ["schtasks.exe", "/Delete", "/TN", tn, "/F"],
@@ -341,7 +376,7 @@ def unregister_update_scheduler(
             subprocess.run([systemctl, *scope_flag, "daemon-reload"], capture_output=True, check=False)
 
         crontab_bin = shutil.which("crontab")
-        if scope == "user" and crontab_bin:
+        if scope == "user" and remove_user_cron and crontab_bin:
             cur = subprocess.run([crontab_bin, "-l"], capture_output=True, text=True, check=False)
             if cur.returncode == 0 and _cron_marker(app_id) in (cur.stdout or ""):
                 kept = [ln for ln in cur.stdout.splitlines() if _cron_marker(app_id) not in ln]

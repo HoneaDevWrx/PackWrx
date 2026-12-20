@@ -69,13 +69,13 @@ class WelcomePage(QWidget):
         super().__init__()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(14)
+        layout.setSpacing(10)
 
         hero = QFrame()
         hero.setObjectName("HeroCard")
         hero_layout = QHBoxLayout(hero)
-        hero_layout.setContentsMargins(18, 18, 18, 18)
-        hero_layout.setSpacing(16)
+        hero_layout.setContentsMargins(16, 14, 16, 14)
+        hero_layout.setSpacing(14)
 
         if hero_banner_path and hero_banner_path.is_file():
             banner_lbl = QLabel()
@@ -141,7 +141,7 @@ class WelcomePage(QWidget):
                 card = QFrame()
                 card.setObjectName("HighlightCard")
                 c_lay = QHBoxLayout(card)
-                c_lay.setContentsMargins(12, 9, 12, 9)
+                c_lay.setContentsMargins(12, 7, 12, 7)
                 c_lay.setSpacing(10)
                 dot = QLabel("✦")
                 dot.setStyleSheet(f"color: {theme.accent_primary}; font-weight: 700;")
@@ -208,6 +208,8 @@ class DependenciesPage(QWidget):
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._container = QWidget()
         self._list_layout = QVBoxLayout(self._container)
         self._list_layout.setContentsMargins(0, 0, 4, 0)
@@ -271,6 +273,7 @@ class DependenciesPage(QWidget):
             col.setSpacing(2)
             name_lbl = QLabel(st.rule.name)
             name_lbl.setStyleSheet(f"color: {t.text_primary}; font-weight: 600;")
+            name_lbl.setWordWrap(True)
             col.addWidget(name_lbl)
 
             detail_lbl = QLabel(st.detected_detail)
@@ -575,6 +578,15 @@ class OptionsPage(QWidget):
             )
         )
 
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        content_widget = QWidget()
+        body_layout = QVBoxLayout(content_widget)
+        body_layout.setContentsMargins(0, 0, 6, 0)
+        body_layout.setSpacing(10)
+
         # Scope selection card (when allow_scope_selection=True)
         self.user_scope_rb: QRadioButton | None = None
         self.machine_scope_rb: QRadioButton | None = None
@@ -602,7 +614,7 @@ class OptionsPage(QWidget):
             self.machine_scope_rb.toggled.connect(self._on_scope_toggled)
             sc_lay.addWidget(self.user_scope_rb)
             sc_lay.addWidget(self.machine_scope_rb)
-            layout.addWidget(scope_card)
+            body_layout.addWidget(scope_card)
 
         # Install location card
         loc_card = QFrame()
@@ -634,7 +646,7 @@ class OptionsPage(QWidget):
         self.space_label.setObjectName("MutedLabel")
         loc_lay.addWidget(self.space_label)
         self._update_space_label()
-        layout.addWidget(loc_card)
+        body_layout.addWidget(loc_card)
 
         # Existing installation replacement confirmation card
         self.existing_card = QFrame()
@@ -659,7 +671,7 @@ class OptionsPage(QWidget):
         self.replace_confirm_cb.toggled.connect(lambda _: self.requirements_changed.emit())
         ex_lay.addWidget(self.replace_confirm_cb)
         self.existing_card.setVisible(False)
-        layout.addWidget(self.existing_card)
+        body_layout.addWidget(self.existing_card)
 
         # Optional components
         if manifest.packages:
@@ -673,7 +685,8 @@ class OptionsPage(QWidget):
             comp_lay.addWidget(comp_hdr)
 
             for pkg in manifest.packages:
-                cb = QCheckBox(f"{pkg.name}" + (" (Required)" if pkg.required else ""))
+                safe_name = pkg.name.replace("&", "&&")
+                cb = QCheckBox(f"{safe_name}" + (" (Required)" if pkg.required else ""))
                 cb.setChecked(pkg.required or pkg.default_selected)
                 cb.setEnabled(not pkg.required)
                 comp_lay.addWidget(cb)
@@ -683,7 +696,7 @@ class OptionsPage(QWidget):
                     d_lbl.setWordWrap(True)
                     comp_lay.addWidget(d_lbl)
                 self._component_boxes[pkg.id] = cb
-            layout.addWidget(comp_card)
+            body_layout.addWidget(comp_card)
 
         # Shortcuts, PATH & Auto-Update tasks
         task_card = QFrame()
@@ -727,8 +740,10 @@ class OptionsPage(QWidget):
             info.setObjectName("MutedLabel")
             task_lay.addWidget(info)
 
-        layout.addWidget(task_card)
-        layout.addStretch(1)
+        body_layout.addWidget(task_card)
+        body_layout.addStretch(1)
+        scroll.setWidget(content_widget)
+        layout.addWidget(scroll, 1)
         self.refresh_existing()
 
     def _on_scope_toggled(self) -> None:

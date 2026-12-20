@@ -87,8 +87,11 @@ def _apply_extracted_permissions(target: Path, unix_mode: int | None, machine_sc
     if os.name == "nt":
         return
     if machine_scope:
-        is_exec = bool(unix_mode and (unix_mode & stat.S_IXUSR)) or bool(target.stat().st_mode & stat.S_IXUSR)
-        os.chmod(target, 0o755 if is_exec else 0o644)
+        if target.name.lower().endswith(".dll"):
+            os.chmod(target, 0o644)
+        else:
+            is_exec = bool(unix_mode and (unix_mode & stat.S_IXUSR)) or bool(target.stat().st_mode & stat.S_IXUSR)
+            os.chmod(target, 0o755 if is_exec else 0o644)
     elif unix_mode:
         os.chmod(target, unix_mode & 0o777)
 
@@ -221,9 +224,12 @@ def extract_archive(
                         raise ValueError(f"Refusing symlink inside extracted archive: {rel_norm}")
                     if candidate.is_file():
                         installed_files.append(rel_norm)
-                        if os.name != "nt" and not rel_norm.endswith(".dll"):
+                        if os.name != "nt":
                             st_mode = candidate.stat().st_mode
-                            if machine_scope:
+                            if rel_norm.lower().endswith(".dll"):
+                                if machine_scope:
+                                    os.chmod(candidate, 0o644)
+                            elif machine_scope:
                                 os.chmod(candidate, 0o755 if (st_mode & stat.S_IXUSR) else 0o644)
                             elif st_mode & stat.S_IXUSR:
                                 os.chmod(candidate, st_mode | 0o755)

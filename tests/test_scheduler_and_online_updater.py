@@ -75,7 +75,7 @@ def test_windows_task_xml_and_linux_scheduler_lifecycle(tmp_path: Path, monkeypa
                 "enabled": True,
                 "provider": "https",
                 "url": "https://cdn.example.com/sched",
-                "auto_update": {"enabled": True, "interval_hours": 8},
+                "auto_update": {"enabled": True, "mode": "auto", "interval_hours": 8},
             },
         }
     )
@@ -586,3 +586,96 @@ def test_update_dialog_close_blocked_while_check_worker_running(tmp_path: Path) 
     dlg._check_worker = None
     dlg.close()
     app.processEvents()
+
+
+def test_online_updater_aborts_when_component_download_fails(tmp_path: Path, monkeypatch) -> None:
+    import packwrx.engine.online_updater as ou
+    from packwrx.engine.remote import RemotePackageSpec, RemoteReleaseManifest
+
+    install_dir = tmp_path / "app"
+    meta = install_dir / ".packwrx"
+    meta.mkdir(parents=True)
+    (install_dir / "Core.exe").write_text("v1-core", encoding="utf-8")
+    (install_dir / "Studio.exe").write_text("v1-studio", encoding="utf-8")
+
+    manifest = PackWrxManifest.model_validate(
+        {
+            "app": {"id": "com.example.compabort", "name": "CompAbort", "version": "1.0.0"},
+            "payload": {"main_executable": "Core.exe"},
+            "packages": [
+                {"id": "studio-gui", "name": "Studio GUI", "default_selected": True, "required": False}
+            ],
+            "online": {
+                "enabled": True,
+                "provider": "https",
+                "url": "https://cdn.example.com/compabort/latest.json",
+            },
+        }
+    )
+    (meta / "manifest.json").write_text(manifest.to_json(), encoding="utf-8")
+    receipt = InstallReceipt(
+        schemaVersion=1,
+        installer="packwrx",
+        packwrxVersion="1.0.0",
+        appId="com.example.compabort",
+        appName="CompAbort",
+        version="1.0.0",
+        platform="windows",
+        scope="user",
+        installMode="online",
+        installDir=str(install_dir),
+        mainExecutable="Core.exe",
+        selectedComponents=["studio-gui"],
+        files=["Core.exe", "Studio.exe"],
+    )
+    receipt.save(install_dir)
+
+    asset_core = RemoteAssetSpec(
+        file_name="core-2.0.0.zip",
+        location="https://cdn.example.com/core-2.0.0.zip",
+        sha256="a" * 64,
+        size_bytes=12,
+        kind="archive",
+    )
+    asset_gui = RemoteAssetSpec(
+        file_name="studio-gui-2.0.0.zip",
+        location="https://cdn.example.com/studio-gui-2.0.0.zip",
+        sha256="b" * 64,
+        size_bytes=12,
+        kind="archive",
+    )
+    status = AppUpdateStatus(
+        status="update_available",
+        app_id="com.example.compabort",
+        app_name="CompAbort",
+        current_version="1.0.0",
+        latest_version="2.0.0",
+        asset=asset_core,
+        message="Update available",
+    )
+
+    class _FakeClient:
+        def fetch_manifest(self, plat: str) -> RemoteReleaseManifest:
+            return RemoteReleaseManifest(
+                version="2.0.0",
+                published_at_utc="",
+                release_notes_url=None,
+                platform_archive=asset_core,
+                platform_installer=None,
+                packages={"studio-gui": RemotePackageSpec(id="studio-gui", version="2.0.0", asset=asset_gui)},
+                source_format="packwrx",
+            )
+
+        def download_file(self, location, dest_dir: Path, file_name: str, expected_sha256=None, expected_size=0, progress_cb=None):
+            if "studio-gui" in file_name:
+                raise ConnectionError("transient network drop")
+            out = dest_dir / file_name
+            out.write_bytes(b"zip")
+            return out
+
+    monkeypatch.setattr(ou, "create_remote_client", lambda *a, **k: _FakeClient())
+    ok, msg = ou.apply_installed_app_update(install_dir, status=status)
+    assert ok is False
+    assert "Component update download failed" in msg
+    assert (install_dir / "Core.exe").read_text(encoding="utf-8") == "v1-core"
+    assert (install_dir / "Studio.exe").read_text(encoding="utf-8") == "v1-studio"

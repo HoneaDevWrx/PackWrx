@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -117,6 +119,11 @@ class InstallerWizard(QWidget):
         self._worker: _InstallWorker | None = None
         self._receipt: InstallReceipt | None = None
         self._install_failed = False
+        self._launch_result_file: str | None = (
+            str(resume_state.get("launch_result_file"))
+            if isinstance(resume_state, dict) and resume_state.get("launch_result_file")
+            else None
+        )
 
         self.setWindowTitle(f"{manifest.app.effective_display_name} Setup")
         self.setWindowIcon(load_window_icon(self.icon_path))
@@ -331,11 +338,32 @@ class InstallerWizard(QWidget):
             ):
                 main_exe = Path(self._receipt.installDir) / self._receipt.mainExecutable
                 if main_exe.is_file():
-                    self.engine.launch_installed_app(
-                        main_exe,
-                        self.manifest.install.launch_after_install.args,
-                        InstallContext(self.manifest, self.bundle_dir, Path(self._receipt.installDir)),
-                    )
+                    if self._launch_result_file:
+                        try:
+                            Path(self._launch_result_file).write_text(
+                                json.dumps(
+                                    {
+                                        "exe": str(main_exe),
+                                        "args": list(self.manifest.install.launch_after_install.args),
+                                        "installDir": str(self._receipt.installDir),
+                                    }
+                                ),
+                                encoding="utf-8",
+                            )
+                        except OSError:
+                            pass
+                        else:
+                            if os.name != "nt":
+                                try:
+                                    os.chmod(self._launch_result_file, 0o644)
+                                except OSError:
+                                    pass
+                    elif not (os.name != "nt" and is_elevated()):
+                        self.engine.launch_installed_app(
+                            main_exe,
+                            self.manifest.install.launch_after_install.args,
+                            InstallContext(self.manifest, self.bundle_dir, Path(self._receipt.installDir)),
+                        )
             self.close()
             return
 
@@ -427,8 +455,41 @@ class InstallerWizard(QWidget):
         auto_upd = self.options_page.auto_update_enabled()
         replace_ok = self.options_page.replace_confirmed()
 
+        cancel_codes = (1223,) if os.name == "nt" else (1223, 126, 127)
+        if chosen_scope == "user" and existing_scope == "machine" and not is_elevated():
+            # [P1-5] Elevate ONLY the machine-scope uninstall, then run the user-scope install unelevated.
+            for ex in existing_list:
+                if ex.scope != "machine":
+                    continue
+                try:
+                    rc = relaunch_elevated(
+                        ["--uninstall", "--silent", "--dir", str(ex.install_dir)],
+                        gui_mode=True,
+                        silent=True,
+                    )
+                except Exception as exc:
+                    QMessageBox.critical(self, "Administrator Privileges Required", str(exc))
+                    return False
+                if rc in cancel_codes:
+                    return False
+                if rc != 0:
+                    QMessageBox.critical(
+                        self,
+                        "Elevated Removal Failed",
+                        f"Could not remove previous machine-scope installation (exit code {rc}).",
+                    )
+                    return False
+            existing_list = [ex for ex in existing_list if ex.scope != "machine"]
+            existing_scope = existing_list[0].scope if existing_list else None
+
         if requires_elevation(self.manifest, chosen_scope, install_dir, existing_scope) and not is_elevated():
+            import tempfile
+
             online_cfg = self.engine.manifest.online
+            launch_dir = Path(tempfile.mkdtemp(prefix="packwrx-launch-"))
+            if os.name != "nt":
+                os.chmod(launch_dir, 0o755)
+            launch_result_path = launch_dir / "launch.json"
             state_payload = {
                 "install_dir": str(install_dir),
                 "scope": chosen_scope,
@@ -440,6 +501,7 @@ class InstallerWizard(QWidget):
                 "replace_existing_confirmed": replace_ok,
                 "persist_remote_credentials": persist_creds,
                 "remote_credentials": remote_creds.to_dict() if remote_creds else None,
+                "launch_result_file": str(launch_result_path),
                 "online_override": {
                     "url": online_cfg.url,
                     "host": online_cfg.host,
@@ -448,21 +510,44 @@ class InstallerWizard(QWidget):
                     "aws_bucket": online_cfg.aws_bucket,
                 },
             }
-            handoff_file = write_handoff_state(state_payload, self.manifest.app.id)
+            try:
+                handoff_file = write_handoff_state(state_payload, self.manifest.app.id)
+            except Exception as exc:
+                shutil.rmtree(launch_dir, ignore_errors=True)
+                QMessageBox.critical(self, "Administrator Privileges Required", str(exc))
+                return False
             try:
                 rc = relaunch_elevated(["--resume-state", str(handoff_file)], gui_mode=True)
             except Exception as exc:
                 handoff_file.unlink(missing_ok=True)
+                shutil.rmtree(launch_dir, ignore_errors=True)
                 QMessageBox.critical(self, "Administrator Privileges Required", str(exc))
                 return False
 
-            if rc == 1223:
+            if rc in cancel_codes:
                 handoff_file.unlink(missing_ok=True)
+                shutil.rmtree(launch_dir, ignore_errors=True)
                 return False
             if rc == 0:
+                if launch_result_path.is_file():
+                    try:
+                        req = json.loads(launch_result_path.read_text(encoding="utf-8"))
+                        exe_p = Path(str(req.get("exe") or ""))
+                        dir_p = Path(str(req.get("installDir") or exe_p.parent))
+                        launch_args = [str(a) for a in (req.get("args") or [])]
+                        if exe_p.is_file():
+                            self.engine.launch_installed_app(
+                                exe_p,
+                                launch_args,
+                                InstallContext(self.manifest, self.bundle_dir, dir_p),
+                            )
+                    except (OSError, ValueError):
+                        pass
+                shutil.rmtree(launch_dir, ignore_errors=True)
                 self.close()
                 return False
             handoff_file.unlink(missing_ok=True)
+            shutil.rmtree(launch_dir, ignore_errors=True)
             QMessageBox.critical(self, "Elevated Setup Failed", f"Elevated installer exited with code {rc}.")
             return False
 
@@ -538,6 +623,14 @@ class InstallerWizard(QWidget):
         self._install_failed = False
         self.finish_page.set_installed_version(receipt.version)
         self.finish_page.result_note.setText(f"Installed to: {receipt.installDir} ({receipt.scope} scope)")
+        if (
+            os.name != "nt"
+            and is_elevated()
+            and not self._launch_result_file
+            and self.finish_page.launch_cb is not None
+        ):
+            self.finish_page.launch_cb.setChecked(False)
+            self.finish_page.launch_cb.setVisible(False)
         finish_idx = self.stack.indexOf(self.finish_page)
         self.stack.setCurrentIndex(finish_idx)
         self._update_nav_buttons()
@@ -706,15 +799,6 @@ class UninstallerWizard(QWidget):
         if self._worker is not None and self._worker.isRunning():
             event.ignore()
             return
-        if (
-            self.online_auth_page is not None
-            and self.online_auth_page._test_worker is not None
-            and self.online_auth_page._test_worker.isRunning()
-        ):
-            self.online_auth_page._test_worker.quit()
-            if not self.online_auth_page._test_worker.wait(500):
-                event.ignore()
-                return
         super().closeEvent(event)
 
 

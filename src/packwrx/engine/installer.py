@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import base64
 import json
 import os
@@ -72,10 +73,16 @@ def _build_windows_self_delete_ps(
     target_file: Path | str,
     install_dir: Path | str,
     remove_empty_dir: bool = True,
+    wait_pid: int | None = None,
 ) -> str:
     """Build a PowerShell retry script that deletes a running Windows exe/ps1 and optionally its empty dir."""
     exe_lit = str(target_file).replace("'", "''")
     dir_lit = str(install_dir).replace("'", "''")
+    wait_prefix = (
+        f"Wait-Process -Id {int(wait_pid)} -Timeout 60 -ErrorAction SilentlyContinue; "
+        if wait_pid is not None and int(wait_pid) > 0
+        else ""
+    )
     dir_cleanup = (
         f"; for ($j = 0; $j -lt 10; $j++) {{ "
         f"if (-not (Test-Path -LiteralPath '{dir_lit}')) {{ break }}; "
@@ -87,7 +94,7 @@ def _build_windows_self_delete_ps(
         else ""
     )
     return (
-        f"$exe = '{exe_lit}'; "
+        f"{wait_prefix}$exe = '{exe_lit}'; "
         "for ($i = 0; $i -lt 40; $i++) { "
         "Start-Sleep -Milliseconds 500; "
         "Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue; "
@@ -95,6 +102,45 @@ def _build_windows_self_delete_ps(
         "}"
         f"{dir_cleanup}"
     )
+
+
+def _normalize_linux_machine_metadata(install_dir: Path) -> None:
+    """Ensure Linux machine-scope install directories and non-secret metadata are world-readable/traversable."""
+    if os.name == "nt" or not install_dir.is_dir():
+        return
+    try:
+        os.chmod(install_dir, 0o755)
+    except OSError:
+        pass
+    for root, dirs, files in os.walk(install_dir):
+        root_p = Path(root)
+        for d in dirs:
+            dp = root_p / d
+            if not dp.is_symlink():
+                try:
+                    os.chmod(dp, 0o755)
+                except OSError:
+                    pass
+        if root_p.name == ".packwrx" or ".packwrx" in root_p.parts:
+            for fname in files:
+                fp = root_p / fname
+                if fp.is_symlink():
+                    continue
+                try:
+                    if fname == "credentials.dat":
+                        os.chmod(fp, 0o600)
+                    elif bool(os.stat(fp).st_mode & 0o111):
+                        os.chmod(fp, 0o755)
+                    else:
+                        os.chmod(fp, 0o644)
+                except OSError:
+                    pass
+    receipt_p = install_dir / RECEIPT_FILENAME
+    if receipt_p.is_file() and not receipt_p.is_symlink():
+        try:
+            os.chmod(receipt_p, 0o644)
+        except OSError:
+            pass
 
 
 def _spawn_windows_detached_delete(target_file: Path, working_dir: Path) -> None:
@@ -122,67 +168,84 @@ def _cleanup_receipt_artifacts(
     scope: str,
     platform_name: str,
     log_cb=None,
+    *,
+    remove_os_integrations: bool = True,
+    remove_files: bool = True,
+    remove_linux_index: bool = True,
+    remove_scheduler_fallback: bool = True,
+    remove_user_profile_block: bool = True,
+    remove_user_cron: bool = True,
 ) -> None:
-    """Unregister OS integrations and remove tracked receipt files under target_dir."""
+    """Unregister OS integrations and/or remove tracked receipt files under target_dir."""
     if receipt is None:
         return
-    app_id = receipt.appId or fallback_app_id
-    unregister_update_scheduler(
-        app_id,
-        task_name=receipt.updateTaskName,
-        scheduler_files=receipt.updateSchedulerFiles,
-        scope=scope,
-        platform_name=platform_name,
-        log_cb=log_cb,
-    )
-    for sc in receipt.shortcuts:
-        p = Path(sc)
-        if p.is_file():
+    if remove_os_integrations:
+        app_id = receipt.appId or fallback_app_id
+        unregister_update_scheduler(
+            app_id,
+            task_name=receipt.updateTaskName,
+            scheduler_files=receipt.updateSchedulerFiles,
+            scope=scope,
+            platform_name=platform_name,
+            log_cb=log_cb,
+            allow_windows_fallback=remove_scheduler_fallback,
+            remove_user_cron=remove_user_cron,
+        )
+        for sc in receipt.shortcuts:
+            p = Path(sc)
+            if p.is_file():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+            if p.parent.is_dir() and not any(p.parent.iterdir()):
+                try:
+                    p.parent.rmdir()
+                except OSError:
+                    pass
+        for sym in receipt.symlinks:
+            p = Path(sym)
+            if p.is_symlink() or p.is_file():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+        if receipt.pathEntries and platform_name == "windows":
+            remove_windows_path(receipt.pathEntries, scope=scope)
+        if platform_name == "linux":
+            remove_linux_path_integration(
+                app_id,
+                receipt.linuxProfileFiles,
+                scope=scope,
+                remove_user_profile_block=remove_user_profile_block,
+            )
+            if remove_linux_index:
+                remove_linux_install_index(app_id, scope=scope)
+        if receipt.uninstallRegistryKey and platform_name == "windows":
+            unregister_windows_uninstall(receipt.uninstallRegistryKey)
+        for f_str in (receipt.desktopFile, receipt.iconFile):
+            if f_str:
+                fp = Path(f_str)
+                if fp.is_file():
+                    try:
+                        fp.unlink()
+                    except OSError:
+                        pass
+
+    if remove_files:
+        current_exe = Path(sys.executable).resolve() if getattr(sys, "frozen", False) else None
+        for rel in receipt.files:
             try:
-                p.unlink()
-            except OSError:
-                pass
-        if p.parent.is_dir() and not any(p.parent.iterdir()):
-            try:
-                p.parent.rmdir()
-            except OSError:
-                pass
-    for sym in receipt.symlinks:
-        p = Path(sym)
-        if p.is_symlink() or p.is_file():
-            try:
-                p.unlink()
-            except OSError:
-                pass
-    if receipt.pathEntries and platform_name == "windows":
-        remove_windows_path(receipt.pathEntries, scope=scope)
-    if platform_name == "linux":
-        remove_linux_path_integration(app_id, receipt.linuxProfileFiles, scope=scope)
-        remove_linux_install_index(app_id, scope=scope)
-    if receipt.uninstallRegistryKey and platform_name == "windows":
-        unregister_windows_uninstall(receipt.uninstallRegistryKey)
-    for f_str in (receipt.desktopFile, receipt.iconFile):
-        if f_str:
-            fp = Path(f_str)
-            if fp.is_file():
+                fp = safe_subpath(target_dir, rel)
+            except ValueError:
+                continue
+            if fp.is_file() or fp.is_symlink():
+                if os.name == "nt" and current_exe and fp.resolve() == current_exe:
+                    continue
                 try:
                     fp.unlink()
                 except OSError:
                     pass
-
-    current_exe = Path(sys.executable).resolve() if getattr(sys, "frozen", False) else None
-    for rel in receipt.files:
-        try:
-            fp = safe_subpath(target_dir, rel)
-        except ValueError:
-            continue
-        if fp.is_file() or fp.is_symlink():
-            if os.name == "nt" and current_exe and fp.resolve() == current_exe:
-                continue
-            try:
-                fp.unlink()
-            except OSError:
-                pass
 
 
 class InstallEngine:
@@ -328,16 +391,17 @@ class InstallEngine:
         if meta_folder.is_dir():
             shutil.copytree(meta_folder, backup_dir / ".packwrx", dirs_exist_ok=True)
 
-        # Unregister previous scheduler & OS integrations and remove tracked files
-        old_scope = existing.scope if existing.scope in ("user", "machine") else ctx.scope
+        # Remove tracked files first; OS integrations are unregistered only after new files deploy cleanly
         if receipt:
             _cleanup_receipt_artifacts(
                 src_dir,
                 receipt,
                 fallback_app_id=self.manifest.app.id,
-                scope=old_scope,
+                scope=(existing.scope if existing.scope in ("user", "machine") else ctx.scope),
                 platform_name=ctx.platform,
                 log_cb=ctx.log,
+                remove_os_integrations=False,
+                remove_files=True,
             )
         else:
             # No receipt (e.g., legacy install): clear legacy Inno files and executable artifacts in src_dir
@@ -448,19 +512,24 @@ class InstallEngine:
         effective_scope: str,
         launch_after: bool | None,
     ) -> InstallReceipt | tuple[list[str], Path, PackWrxManifest]:
-        # 1. Detect existing installations
-        existing_list: list[ExistingInstallation] = []
+        # 1. Detect existing installations while preserving any caller-supplied cross-dir targets
+        existing_list: list[ExistingInstallation] = list(ctx.existing_installations)
+        seen_dirs: set[Path] = {ex.install_dir.resolve() for ex in existing_list}
         if self.manifest.install.detect_existing_install:
-            existing_list = detect_existing_installations(
+            for ex in detect_existing_installations(
                 self.manifest,
                 target_dir=install_dir,
                 platform_name=ctx.platform,
-            )
-            ctx.existing_installations = existing_list
+            ):
+                resolved_ex = ex.install_dir.resolve()
+                if resolved_ex not in seen_dirs:
+                    existing_list.append(ex)
+                    seen_dirs.add(resolved_ex)
+        ctx.existing_installations = existing_list
 
         if existing_list:
             policy = self.manifest.install.replace_existing_policy
-            if policy == "abort":
+            if policy == "abort" and not ctx.is_autoupdate:
                 first = existing_list[0]
                 raise RuntimeError(
                     f"Existing installation detected at {first.install_dir} (v{first.installed_version}) "
@@ -485,6 +554,15 @@ class InstallEngine:
         rollback_root: Path | None = None
         backups: list[tuple[ExistingInstallation, Path]] = []
         extracted_into_target: list[str] = []
+        shortcuts: list[str] = []
+        symlinks: list[str] = []
+        path_entries: list[str] = []
+        linux_profile_files: list[str] = []
+        reg_key = ""
+        desktop_file = ""
+        icon_file = ""
+        update_task_name = ""
+        update_sched_files: list[str] = []
 
         delegated_to_child = False
         try:
@@ -563,6 +641,8 @@ class InstallEngine:
                             "--scope",
                             effective_scope,
                         ]
+                        if effective_manifest.packages:
+                            delegated_cmd.extend(["--components", ",".join(sorted(ctx.selected_components))])
                         if ctx.is_autoupdate:
                             delegated_cmd.append("--autoupdate")
                         will_launch = (
@@ -580,7 +660,9 @@ class InstallEngine:
                             delegated_cmd.append("--desktop-shortcut")
                         else:
                             delegated_cmd.append("--no-desktop-shortcut")
-                        if not ctx.enable_auto_update:
+                        if ctx.enable_auto_update:
+                            delegated_cmd.append("--auto-update")
+                        else:
                             delegated_cmd.append("--no-auto-update")
 
                         delegated_to_child = True
@@ -612,6 +694,15 @@ class InstallEngine:
                             )
                             comp_archives[comp.id] = (comp_dl, comp.subpath, comp.sha256)
                             pkg_versions[comp.id] = comp.version or effective_manifest.app.version
+                        else:
+                            bundled_comp = self._resolve_bundle_file(comp.archive_path) if comp.archive_path else None
+                            if bundled_comp is None or not bundled_comp.is_file():
+                                if comp.required:
+                                    # Required base component may be shipped directly inside platform_archive.
+                                    continue
+                                raise FileNotFoundError(
+                                    f"Selected component '{comp.id}' is missing from remote manifest and has no remote_path or bundled archive."
+                                )
                 except Exception as exc:
                     safe_err = redact_secrets(str(exc), secrets_list)
                     if effective_manifest.online.fallback_to_bundled_payload and self._has_bundled_payload():
@@ -720,8 +811,11 @@ class InstallEngine:
             ctx.installed_files = list(extracted_into_target)
             ctx.set_progress(83, "Running post-extract hooks...")
             self.hooks.after_extract(ctx)
+            for extra_rel in ctx.installed_files:
+                if extra_rel not in extracted_into_target:
+                    extracted_into_target.append(extra_rel)
 
-            # 6. Install metadata, sealed credentials, uninstaller & updater binary
+            # 6. Install metadata, sealed credentials, uninstaller & updater binary (keep prior OS integrations until step 9 succeeds)
             uninstaller_path, updater_path = self._install_uninstaller_and_updater(
                 effective_manifest=effective_manifest,
                 install_dir=install_dir,
@@ -732,14 +826,6 @@ class InstallEngine:
 
             # 7. OS Integration (user or machine scope)
             ctx.set_progress(88, "Configuring shortcuts and system integration...")
-            shortcuts: list[str] = []
-            symlinks: list[str] = []
-            path_entries: list[str] = []
-            linux_profile_files: list[str] = []
-            reg_key = ""
-            desktop_file = ""
-            icon_file = ""
-
             main_rel = effective_manifest.payload.executable_for_platform(ctx.platform)
             main_exe = install_dir / main_rel
             bundled_icon = self._resolve_bundled_asset(effective_manifest.branding.icon)
@@ -769,8 +855,6 @@ class InstallEngine:
                 ]
 
             # 8. Register periodic update scheduler when online auto-update is enabled
-            update_task_name = ""
-            update_sched_files: list[str] = []
             auto_upd_active = bool(
                 effective_manifest.online.enabled
                 and effective_manifest.online.auto_update.enabled
@@ -827,8 +911,53 @@ class InstallEngine:
                 iconFile=icon_file,
             )
             receipt.save(install_dir)
+            if ctx.platform == "linux" and effective_scope == "machine":
+                _normalize_linux_machine_metadata(install_dir)
             if ctx.platform == "linux":
                 write_linux_install_index(receipt)
+
+            # Defer superseded OS integration cleanup until after the new receipt is committed on disk.
+            new_shortcuts = {s.lower() for s in shortcuts}
+            new_symlinks = {s for s in symlinks}
+            new_paths = {p.lower() if ctx.platform == "windows" else p for p in path_entries}
+            new_sched_files = {f for f in update_sched_files}
+            new_profile_files = {f for f in linux_profile_files}
+            for ex, _bdir in backups:
+                if not ex.receipt:
+                    continue
+                old_scope = ex.scope if ex.scope in ("user", "machine") else ctx.scope
+                old_rc = ex.receipt
+                filtered = InstallReceipt(
+                    **{
+                        **old_rc.__dict__,
+                        "shortcuts": [s for s in old_rc.shortcuts if s.lower() not in new_shortcuts],
+                        "symlinks": [s for s in old_rc.symlinks if s not in new_symlinks],
+                        "pathEntries": [
+                            p for p in old_rc.pathEntries
+                            if (p.lower() if ctx.platform == "windows" else p) not in new_paths
+                        ],
+                        "uninstallRegistryKey": "" if old_rc.uninstallRegistryKey == reg_key else old_rc.uninstallRegistryKey,
+                        "desktopFile": "" if old_rc.desktopFile == desktop_file else old_rc.desktopFile,
+                        "iconFile": "" if old_rc.iconFile == icon_file else old_rc.iconFile,
+                        "updateTaskName": "" if old_rc.updateTaskName == update_task_name else old_rc.updateTaskName,
+                        "updateSchedulerFiles": [f for f in old_rc.updateSchedulerFiles if f not in new_sched_files],
+                        "linuxProfileFiles": [f for f in old_rc.linuxProfileFiles if f not in new_profile_files],
+                    }
+                )
+                _cleanup_receipt_artifacts(
+                    ex.install_dir,
+                    filtered,
+                    fallback_app_id=self.manifest.app.id,
+                    scope=old_scope,
+                    platform_name=ctx.platform,
+                    log_cb=ctx.log,
+                    remove_os_integrations=True,
+                    remove_files=False,
+                    remove_linux_index=(old_scope != effective_scope),
+                    remove_scheduler_fallback=False,
+                    remove_user_profile_block=(old_scope == "user" and not (effective_scope == "user" and bool(path_entries))),
+                    remove_user_cron=(old_scope == "user" and not (effective_scope == "user" and auto_upd_active)),
+                )
 
             ctx.set_progress(97, "Running post-install hooks...")
             self.hooks.after_install(ctx)
@@ -850,6 +979,72 @@ class InstallEngine:
             if backups or extracted_into_target:
                 ctx.log("Installation failed — restoring previous installation state...")
                 self._restore_backups(backups, install_dir, extracted_into_target)
+            has_new_os = any(
+                (shortcuts, symlinks, path_entries, linux_profile_files, reg_key, desktop_file, icon_file, update_task_name, update_sched_files)
+            )
+            if has_new_os:
+                old_shortcuts = {s.lower() for ex, _ in backups if ex.receipt for s in ex.receipt.shortcuts}
+                old_symlinks = {s for ex, _ in backups if ex.receipt for s in ex.receipt.symlinks}
+                old_paths = {
+                    (p.lower() if ctx.platform == "windows" else p)
+                    for ex, _ in backups
+                    if ex.receipt
+                    for p in ex.receipt.pathEntries
+                }
+                old_reg_keys = {ex.receipt.uninstallRegistryKey for ex, _ in backups if ex.receipt and ex.receipt.uninstallRegistryKey}
+                old_desktops = {ex.receipt.desktopFile for ex, _ in backups if ex.receipt and ex.receipt.desktopFile}
+                old_icons = {ex.receipt.iconFile for ex, _ in backups if ex.receipt and ex.receipt.iconFile}
+                old_tasks = {ex.receipt.updateTaskName for ex, _ in backups if ex.receipt and ex.receipt.updateTaskName}
+                old_scheds = {f for ex, _ in backups if ex.receipt for f in ex.receipt.updateSchedulerFiles}
+                old_profs = {f for ex, _ in backups if ex.receipt for f in ex.receipt.linuxProfileFiles}
+                has_same_scope_backup = any(
+                    ex.receipt and (ex.scope if ex.scope in ("user", "machine") else ctx.scope) == effective_scope
+                    for ex, _ in backups
+                )
+                has_same_scope_user_path_backup = any(
+                    ex.receipt
+                    and (ex.scope if ex.scope in ("user", "machine") else ctx.scope) == "user"
+                    and bool(ex.receipt.pathEntries)
+                    for ex, _ in backups
+                )
+                has_same_scope_user_autoupdate_backup = any(
+                    ex.receipt
+                    and (ex.scope if ex.scope in ("user", "machine") else ctx.scope) == "user"
+                    and bool(ex.receipt.autoUpdateEnabled)
+                    for ex, _ in backups
+                )
+                partial_new = InstallReceipt(
+                    appId=effective_manifest.app.id,
+                    shortcuts=[s for s in shortcuts if s.lower() not in old_shortcuts],
+                    symlinks=[s for s in symlinks if s not in old_symlinks],
+                    pathEntries=[
+                        p for p in path_entries
+                        if (p.lower() if ctx.platform == "windows" else p) not in old_paths
+                    ],
+                    uninstallRegistryKey="" if reg_key in old_reg_keys else reg_key,
+                    desktopFile="" if desktop_file in old_desktops else desktop_file,
+                    iconFile="" if icon_file in old_icons else icon_file,
+                    updateTaskName="" if update_task_name in old_tasks else update_task_name,
+                    updateSchedulerFiles=[f for f in update_sched_files if f not in old_scheds],
+                    linuxProfileFiles=[f for f in linux_profile_files if f not in old_profs],
+                )
+                try:
+                    _cleanup_receipt_artifacts(
+                        install_dir,
+                        partial_new,
+                        fallback_app_id=effective_manifest.app.id,
+                        scope=effective_scope,
+                        platform_name=ctx.platform,
+                        log_cb=ctx.log,
+                        remove_os_integrations=True,
+                        remove_files=False,
+                        remove_linux_index=not has_same_scope_backup,
+                        remove_scheduler_fallback=False,
+                        remove_user_profile_block=(effective_scope == "user" and not has_same_scope_user_path_backup),
+                        remove_user_cron=(effective_scope == "user" and not has_same_scope_user_autoupdate_backup),
+                    )
+                except Exception:
+                    pass
             raise
         finally:
             if temp_dl_dir and not delegated_to_child:
@@ -1131,7 +1326,7 @@ class InstallEngine:
             icon_for_shortcut = main_exe
 
         sc = manifest.install.shortcuts
-        if sc.start_menu and main_exe.is_file() and os.name == "nt":
+        if sc.start_menu and os.name == "nt":
             if scope == "machine":
                 start_menu_root = (
                     Path(os.environ.get("ProgramData") or "C:\\ProgramData")
@@ -1149,14 +1344,15 @@ class InstallEngine:
                     / "Programs"
                 )
             folder = start_menu_root / (sc.start_menu_folder or manifest.app.name)
-            lnk = create_windows_shortcut(
-                folder / f"{manifest.app.effective_display_name}.lnk",
-                main_exe,
-                install_dir,
-                description=manifest.app.tagline or manifest.app.description,
-                icon_path=icon_for_shortcut,
-            )
-            shortcuts.append(str(lnk))
+            if main_exe.is_file():
+                lnk = create_windows_shortcut(
+                    folder / f"{manifest.app.effective_display_name}.lnk",
+                    main_exe,
+                    install_dir,
+                    description=manifest.app.tagline or manifest.app.description,
+                    icon_path=icon_for_shortcut,
+                )
+                shortcuts.append(str(lnk))
 
             if manifest.online.enabled and manifest.online.auto_update.enabled and updater_path and updater_path.suffix.lower() == ".exe":
                 upd_lnk = create_windows_shortcut(
@@ -1195,8 +1391,12 @@ class InstallEngine:
 
         if manifest.install.add_to_path.enabled and ctx.add_to_path:
             subdirs = manifest.install.add_to_path.subdirs
-            targets = [install_dir / s for s in subdirs] if subdirs else [install_dir]
-            path_entries = add_windows_path(targets, scope=scope)
+            if subdirs:
+                targets = [install_dir / s for s in subdirs if (install_dir / s).is_dir()]
+            else:
+                targets = [install_dir] if install_dir.is_dir() else []
+            if targets:
+                path_entries = add_windows_path(targets, scope=scope)
 
         total_bytes = sum(
             (install_dir / rel).stat().st_size for rel in set(installed_files) if (install_dir / rel).is_file()
@@ -1332,25 +1532,31 @@ class UninstallEngine:
         ctx.set_progress(90, "Running post-uninstall hooks...")
         self.hooks.after_uninstall(ctx)
 
-        # Clean up install_dir (safe EncodedCommand retry self-delete on frozen Windows)
-        if getattr(sys, "frozen", False) and os.name == "nt":
-            exe_path = Path(sys.executable).resolve()
-            if self.install_dir.resolve() in exe_path.parents:
-                ps_script = _build_windows_self_delete_ps(exe_path, self.install_dir)
+        # Clean up install_dir (defer self-delete until process exit via atexit + Wait-Process)
+        exe_path = Path(sys.executable).resolve() if getattr(sys, "frozen", False) else None
+        if getattr(sys, "frozen", False) and os.name == "nt" and exe_path is not None and self.install_dir.resolve() in exe_path.parents:
+            target_dir = self.install_dir
+            parent_pid = os.getpid()
+
+            def _spawn_self_delete_on_exit() -> None:
+                ps_script = _build_windows_self_delete_ps(exe_path, target_dir, wait_pid=parent_pid)
                 b64 = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
                 ps_exe = shutil.which("powershell") or "powershell.exe"
-                parent_cwd = (
-                    self.install_dir.parent if self.install_dir.parent.is_dir() else Path(tempfile.gettempdir())
-                )
-                subprocess.Popen(
-                    [ps_exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", b64],
-                    cwd=str(parent_cwd),
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    close_fds=True,
-                    creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
-                )
+                parent_cwd = target_dir.parent if target_dir.parent.is_dir() else Path(tempfile.gettempdir())
+                try:
+                    subprocess.Popen(
+                        [ps_exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", b64],
+                        cwd=str(parent_cwd),
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        close_fds=True,
+                        creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
+                    )
+                except OSError:
+                    pass
+
+            atexit.register(_spawn_self_delete_on_exit)
         else:
             if self.install_dir.is_dir() and not any(self.install_dir.iterdir()):
                 try:

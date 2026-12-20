@@ -5,7 +5,9 @@ from __future__ import annotations
 import getpass
 import os
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import TextIO
 
 from packwrx.engine.args import RuntimeArgs
 from packwrx.engine.elevation import is_elevated, relaunch_elevated, requires_elevation
@@ -91,6 +93,222 @@ def _resolve_headless_credentials(
     return None
 
 
+def print_component_catalog(manifest: PackWrxManifest, out: TextIO | None = None) -> None:
+    """Print the product overview and installable component catalog for terminal users."""
+    stream = out or sys.stdout
+    print(f"{manifest.app.effective_display_name} v{manifest.app.version} — Components", file=stream)
+    if manifest.app.tagline:
+        print(f"  {manifest.app.tagline}", file=stream)
+    if not manifest.packages:
+        print("  (No modular components defined; core payload installs automatically.)", file=stream)
+        return
+    print("", file=stream)
+    for idx, comp in enumerate(manifest.packages, start=1):
+        status = "required" if comp.required else ("default" if comp.default_selected else "optional")
+        size_part = f" ~{comp.size_mb:.0f} MB" if comp.size_mb else ""
+        print(f"  [{idx}] {comp.id:<20} [{status}{size_part}]  {comp.name}", file=stream)
+        if comp.description:
+            print(f"      {comp.description}", file=stream)
+    print("", file=stream)
+    print("Selection tokens: all | default | minimal | none | <id1,id2,...>", file=stream)
+
+
+def _prompt_custom_pages(
+    manifest: PackWrxManifest,
+    existing_values: dict[str, object],
+    input_fn: Callable[[str], str],
+    out: TextIO,
+) -> dict[str, object]:
+    """Collect custom page defaults and prompt interactively for editable fields."""
+    values: dict[str, object] = {}
+    for page in manifest.custom_pages:
+        editable = [f for f in page.fields if f.type != "info"]
+        if not editable:
+            continue
+        if any(f.id not in existing_values for f in editable):
+            print(f"\n--- {page.title} ---", file=out)
+            if page.subtitle:
+                print(page.subtitle, file=out)
+        for fld in editable:
+            if fld.id in existing_values:
+                values[fld.id] = existing_values[fld.id]
+                continue
+            default_val = fld.default
+            if fld.type == "checkbox":
+                cur_bool = bool(default_val)
+                lbl = "Y/n" if cur_bool else "y/N"
+                try:
+                    raw = input_fn(f"  {fld.label} [{lbl}]: ").strip().lower()
+                except EOFError:
+                    raw = ""
+                if raw in ("y", "yes", "true", "1"):
+                    values[fld.id] = True
+                elif raw in ("n", "no", "false", "0"):
+                    values[fld.id] = False
+                else:
+                    values[fld.id] = cur_bool
+            elif fld.type == "select" and fld.options:
+                opts_str = ", ".join(fld.options)
+                default_str = str(default_val) if default_val is not None else fld.options[0]
+                try:
+                    raw = input_fn(f"  {fld.label} ({opts_str}) [{default_str}]: ").strip()
+                except EOFError:
+                    raw = ""
+                values[fld.id] = raw if raw in fld.options else default_str
+            else:
+                default_str = "" if default_val is None else str(default_val)
+                suffix = f" [{default_str}]" if default_str else ""
+                try:
+                    raw = input_fn(f"  {fld.label}{suffix}: ").strip()
+                except EOFError:
+                    raw = ""
+                values[fld.id] = raw if raw else default_val
+    # Preserve any caller-supplied keys not declared in custom_pages.
+    for key, val in existing_values.items():
+        values.setdefault(key, val)
+    return values
+
+
+def _default_custom_values(
+    manifest: PackWrxManifest,
+    existing_values: dict[str, object],
+) -> dict[str, object]:
+    values: dict[str, object] = {}
+    for page in manifest.custom_pages:
+        for fld in page.fields:
+            if fld.type != "info" and fld.id not in existing_values and fld.default is not None:
+                values[fld.id] = fld.default
+    values.update(existing_values)
+    return values
+
+
+def resolve_selected_components(
+    manifest: PackWrxManifest,
+    requested: list[str] | None,
+    skipped: list[str] | None,
+    interactive: bool,
+    selected_override: set[str] | None = None,
+    input_fn: Callable[[str], str] | None = None,
+    out: TextIO | None = None,
+) -> set[str]:
+    """Resolve final selected component IDs with validation, tokens, and interactive toggling."""
+    stream = out or sys.stdout
+    read_input = input_fn if input_fn is not None else input
+    req_ids = {c.id for c in manifest.packages if c.required}
+    id_map = {c.id.lower(): c.id for c in manifest.packages}
+    default_ids = {c.id for c in manifest.packages if c.required or c.default_selected}
+    all_ids = {c.id for c in manifest.packages}
+
+    if selected_override is not None:
+        unknown = sorted(cid for cid in selected_override if cid.lower() not in id_map)
+        if unknown:
+            raise ValueError(f"Unknown component id(s): {', '.join(unknown)}. Valid IDs: {', '.join(c.id for c in manifest.packages)}")
+        selected = req_ids | {id_map[cid.lower()] for cid in selected_override}
+    elif requested is not None:
+        selected = set(req_ids)
+        unknown_tokens: list[str] = []
+        for raw in requested:
+            tok = raw.strip().lower()
+            if not tok:
+                continue
+            if tok == "all":
+                selected |= all_ids
+            elif tok == "default":
+                selected |= default_ids
+            elif tok in ("none", "minimal"):
+                selected = set(req_ids)
+            elif tok in id_map:
+                selected.add(id_map[tok])
+            else:
+                unknown_tokens.append(raw.strip())
+        if unknown_tokens:
+            raise ValueError(
+                f"Unknown component id(s): {', '.join(unknown_tokens)}. "
+                f"Valid IDs: {', '.join(c.id for c in manifest.packages)}"
+            )
+    else:
+        selected = set(default_ids)
+        if interactive and any(not c.required for c in manifest.packages) and skipped is None:
+            print("\nComponent Selection:", file=stream)
+            while True:
+                for idx, comp in enumerate(manifest.packages, start=1):
+                    mark = "R" if comp.required else ("x" if comp.id in selected else " ")
+                    size_part = f" (~{comp.size_mb:.0f} MB)" if comp.size_mb else ""
+                    req_note = " [Required]" if comp.required else ""
+                    print(f"  {idx:>2}. [{mark}] {comp.name} ({comp.id}){size_part}{req_note}", file=stream)
+                    if comp.description:
+                        print(f"          {comp.description}", file=stream)
+                print(
+                    "  Toggle number(s) (e.g. '2' or '2,4'), [a]ll, [d]efault, [m]inimal, [Enter/c] continue, [q] quit:",
+                    file=stream,
+                )
+                try:
+                    raw = read_input("  Select> ").strip().lower()
+                except EOFError:
+                    break
+                if raw in ("", "c", "continue"):
+                    break
+                if raw in ("q", "quit"):
+                    raise KeyboardInterrupt("Component selection cancelled by user.")
+                if raw in ("a", "all"):
+                    selected = set(all_ids)
+                    continue
+                if raw in ("d", "default"):
+                    selected = set(default_ids)
+                    continue
+                if raw in ("m", "minimal", "n", "none"):
+                    selected = set(req_ids)
+                    continue
+                parts = [p.strip() for p in raw.split(",") if p.strip()]
+                handled = False
+                for part in parts:
+                    if part.isdigit():
+                        num = int(part)
+                        if 1 <= num <= len(manifest.packages):
+                            comp = manifest.packages[num - 1]
+                            if comp.required:
+                                print(f"  '{comp.id}' is required and cannot be deselected.", file=stream)
+                            elif comp.id in selected:
+                                selected.discard(comp.id)
+                            else:
+                                selected.add(comp.id)
+                            handled = True
+                        else:
+                            print(f"  Invalid component number: {part}", file=stream)
+                            handled = True
+                    elif part in id_map:
+                        cid = id_map[part]
+                        if cid in req_ids:
+                            print(f"  '{cid}' is required and cannot be deselected.", file=stream)
+                        elif cid in selected:
+                            selected.discard(cid)
+                        else:
+                            selected.add(cid)
+                        handled = True
+                if not handled:
+                    print(f"  Unrecognized selection: '{raw}'", file=stream)
+
+    if skipped:
+        unknown_skip: list[str] = []
+        skip_ids: set[str] = set()
+        for raw in skipped:
+            tok = raw.strip().lower()
+            if not tok:
+                continue
+            if tok in id_map:
+                skip_ids.add(id_map[tok])
+            else:
+                unknown_skip.append(raw.strip())
+        if unknown_skip:
+            raise ValueError(
+                f"Unknown skip-component id(s): {', '.join(unknown_skip)}. "
+                f"Valid IDs: {', '.join(c.id for c in manifest.packages)}"
+            )
+        selected = {cid for cid in selected if cid in req_ids or cid not in skip_ids}
+
+    return selected | req_ids
+
+
 def run_headless_installer(
     manifest: PackWrxManifest,
     bundle_dir: Path,
@@ -98,6 +316,9 @@ def run_headless_installer(
     silent: bool = False,
     raw_argv: list[str] | None = None,
     persist_credentials: bool | None = None,
+    selected_components_override: set[str] | None = None,
+    custom_values_override: dict[str, object] | None = None,
+    remote_credentials_override: RuntimeCredentials | None = None,
 ) -> int:
     """Execute installation in terminal/silent mode (ANSI feedback unless --silent)."""
     platform_name = "windows" if os.name == "nt" else "linux"
@@ -136,7 +357,7 @@ def run_headless_installer(
     replace_confirmed = bool(runtime_args.replace_existing or silent or runtime_args.autoupdate)
     if existing_list:
         policy = manifest.install.replace_existing_policy
-        if policy == "abort" or runtime_args.replace_existing is False:
+        if (policy == "abort" and not runtime_args.autoupdate) or runtime_args.replace_existing is False:
             print(
                 f"ERROR: Existing installation detected at {existing_list[0].install_dir}; aborting.",
                 file=sys.stderr,
@@ -167,9 +388,41 @@ def run_headless_installer(
         if runtime_args.enable_auto_update is not None
         else bool(manifest.online.enabled and manifest.online.auto_update.enabled and manifest.online.auto_update.default_checked)
     )
-    selected_components = {c.id for c in manifest.packages if c.required or c.default_selected}
+    if not silent:
+        print(f"=== {manifest.app.effective_display_name} v{manifest.app.version} Installer ===")
+        if manifest.app.tagline:
+            print(manifest.app.tagline)
+        if manifest.app.description:
+            print(manifest.app.description)
+        if manifest.app.highlights:
+            print("Highlights:")
+            for item in manifest.app.highlights[:5]:
+                print(f"  - {item}")
+        print(f"Scope: {scope}")
+        print(f"Target directory: {install_dir}")
 
-    creds = _resolve_headless_credentials(manifest, runtime_args, silent=silent)
+    try:
+        selected_components = resolve_selected_components(
+            manifest,
+            requested=runtime_args.components,
+            skipped=runtime_args.skip_components,
+            interactive=not silent,
+            selected_override=selected_components_override,
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("Installation cancelled by user.")
+        return 1
+
+    base_custom_values = dict(custom_values_override) if custom_values_override else {}
+    if silent:
+        resolved_custom_values = _default_custom_values(manifest, base_custom_values)
+    else:
+        resolved_custom_values = _prompt_custom_pages(manifest, base_custom_values, input, sys.stdout)
+
+    creds = remote_credentials_override or _resolve_headless_credentials(manifest, runtime_args, silent=silent)
     engine = InstallEngine(manifest, bundle_dir)
 
     def _log(msg: str) -> None:
@@ -180,15 +433,12 @@ def run_headless_installer(
         if not silent and msg:
             print(f"  [{pct:3d}%] {msg}", flush=True)
 
-    if not silent:
-        print(f"=== {manifest.app.effective_display_name} v{manifest.app.version} Installer ({scope}) ===")
-        print(f"Target directory: {install_dir}")
-
     ctx = InstallContext(
         manifest=manifest,
         bundle_dir=bundle_dir,
         install_dir=install_dir,
         selected_components=selected_components,
+        custom_values=resolved_custom_values,
         is_silent=silent,
         is_autoupdate=runtime_args.autoupdate,
         add_to_path=add_to_path,
@@ -217,9 +467,10 @@ def run_headless_installer(
                 print(f"  Hint: {m.rule.install_hint}", file=sys.stderr)
         return 1
 
+    can_launch_app = not (manifest.app.app_type == "gui" and not has_gui_display())
     should_launch = (
         False
-        if runtime_args.no_launch
+        if (runtime_args.no_launch or not can_launch_app)
         else (
             runtime_args.autoupdate and manifest.install.autoupdate_relaunch
             if silent

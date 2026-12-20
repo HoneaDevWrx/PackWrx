@@ -275,6 +275,31 @@ def check_installed_app_update(
     state = load_updater_state(inst_dir)
     skipped_ver = str(state.get("skippedVersion") or "").strip().lstrip("vV")
 
+    if asset is None and not pkg_updates:
+        state.update(
+            {
+                "lastCheckedUtc": now_utc,
+                "latestKnownVersion": remote.version,
+                "lastStatus": "up_to_date",
+                "lastError": "",
+            }
+        )
+        save_updater_state(inst_dir, state)
+        return AppUpdateStatus(
+            status="up_to_date",
+            app_id=manifest.app.id,
+            app_name=manifest.app.effective_display_name,
+            current_version=cur_ver,
+            latest_version=remote.version,
+            release_notes_url=remote.release_notes_url,
+            asset=None,
+            package_updates={},
+            message=f"No release package published yet for platform '{plat}'.",
+            checked_at_utc=now_utc,
+            install_dir=inst_dir,
+            scope=scope,
+        )
+
     if not app_newer and not pkg_updates:
         state.update(
             {
@@ -432,13 +457,24 @@ def apply_installed_app_update(
                         if bp.is_file():
                             shutil.copy2(bp, uninst_stage / bp.name)
 
-                selected = set(receipt.selectedComponents) if receipt and receipt.selectedComponents else {
-                    c.id for c in manifest.packages if c.required or c.default_selected
-                }
+                selected = (
+                    set(receipt.selectedComponents)
+                    if receipt is not None
+                    else {c.id for c in manifest.packages if c.required or c.default_selected}
+                )
                 comp_downloads: dict[str, tuple[Path, str | None, str | None, str]] = {}
                 if manifest.packages and selected:
                     try:
                         remote_rel = client.fetch_manifest(plat)
+                        if (
+                            cur_status.latest_version
+                            and remote_rel.version.strip().lstrip("vV")
+                            != cur_status.latest_version.strip().lstrip("vV")
+                        ):
+                            raise RuntimeError(
+                                f"Remote manifest version changed mid-update "
+                                f"({cur_status.latest_version} -> {remote_rel.version}); retry update."
+                            )
                         for comp in manifest.packages:
                             if not comp.required and comp.id not in selected:
                                 continue
@@ -465,8 +501,21 @@ def apply_installed_app_update(
                                     comp.sha256,
                                     comp.version or (cur_status.latest_version or manifest.app.version),
                                 )
-                    except Exception:
-                        pass
+                            else:
+                                if comp.required:
+                                    continue
+                                raise FileNotFoundError(
+                                    f"Selected component '{comp.id}' is missing from remote manifest and has no remote_path."
+                                )
+                    except Exception as exc:
+                        secrets = [
+                            *manifest.online.auth.secret_values(),
+                            *(creds.secret_values() if creds is not None else []),
+                        ]
+                        safe_err = redact_secrets(str(exc), secrets)
+                        if log_cb:
+                            log_cb(f"Component update download failed (existing install preserved): {safe_err}")
+                        return False, f"Component update download failed: {safe_err}"
 
                 updated_manifest = manifest.model_copy(deep=True)
                 if cur_status.latest_version:
@@ -518,6 +567,15 @@ def apply_installed_app_update(
             ]
             if not (delegated_was_running and manifest.online.auto_update.relaunch_if_was_running):
                 cmd.append("--no-launch")
+            if receipt is not None:
+                cmd.append("--add-to-path" if receipt.pathEntries else "--no-add-to-path")
+                has_desktop_sc = any(Path(s).parent.name.lower() == "desktop" for s in receipt.shortcuts)
+                cmd.append("--desktop-shortcut" if has_desktop_sc else "--no-desktop-shortcut")
+                cmd.append("--auto-update" if receipt.autoUpdateEnabled else "--no-auto-update")
+                if receipt.selectedComponents:
+                    cmd.extend(["--components", ",".join(receipt.selectedComponents)])
+                else:
+                    cmd.extend(["--components", ""])
             if progress_cb:
                 progress_cb(60, "Running verified installer update...")
             proc = subprocess.run(cmd, check=False)

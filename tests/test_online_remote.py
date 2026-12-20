@@ -739,3 +739,37 @@ def parse_hdw_for_test(raw: dict, plat: str):
 
     cfg = OnlineConfig.model_validate({"enabled": True, "provider": "https", "url": "https://cdn.example.com/demo", "manifest_format": "hdw_downloads"})
     return parse_remote_manifest(raw, plat, cfg)
+
+
+def test_parse_remote_manifest_prefers_platform_scoped_packages() -> None:
+    from packwrx.engine.remote import parse_remote_manifest
+
+    cfg = OnlineConfig.model_validate({"enabled": True, "provider": "https", "url": "https://cdn.example.com/demo", "manifest_format": "packwrx"})
+    raw = {
+        "schemaVersion": 1,
+        "version": "1.2.0",
+        "packages": {
+            "shared": {"fileName": "shared-fallback.7z", "url": "https://cdn.example.com/shared-fallback.7z", "sha256": "a" * 64, "sizeBytes": 10},
+            "studio-gui": {"fileName": "wrong-os.7z", "url": "https://cdn.example.com/wrong-os.7z", "sha256": "b" * 64, "sizeBytes": 10},
+        },
+        "platforms": {
+            "windows": {
+                "archive": {"fileName": "core-win.7z", "url": "https://cdn.example.com/core-win.7z", "sha256": "c" * 64, "sizeBytes": 10},
+                "packages": {
+                    "studio-gui": {"fileName": "studio-win.7z", "url": "https://cdn.example.com/studio-win.7z", "sha256": "d" * 64, "sizeBytes": 20},
+                },
+            },
+            "linux": {
+                "archive": {"fileName": "core-linux.7z", "url": "https://cdn.example.com/core-linux.7z", "sha256": "e" * 64, "sizeBytes": 10},
+                "packages": {
+                    "studio-gui": {"fileName": "studio-linux.7z", "url": "https://cdn.example.com/studio-linux.7z", "sha256": "f" * 64, "sizeBytes": 30},
+                },
+            },
+        },
+    }
+    win = parse_remote_manifest(raw, "windows", cfg)
+    lin = parse_remote_manifest(raw, "linux", cfg)
+    assert win.packages["studio-gui"].asset.file_name == "studio-win.7z"
+    assert lin.packages["studio-gui"].asset.file_name == "studio-linux.7z"
+    assert win.packages["shared"].asset.file_name == "shared-fallback.7z"
+    assert lin.packages["shared"].asset.file_name == "shared-fallback.7z"

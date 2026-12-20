@@ -20,6 +20,9 @@ class RuntimeArgs:
     scope: str | None = None
     replace_existing: bool | None = None
     enable_auto_update: bool | None = None
+    components: list[str] | None = None
+    skip_components: list[str] | None = None
+    list_components: bool = False
     uninstall: bool = False
     headless: bool = False
     capture_screenshots: str | None = None
@@ -98,6 +101,36 @@ def parse_runtime_args(argv: list[str]) -> RuntimeArgs:
             parsed.enable_auto_update = True
         elif low in ("--no-auto-update",):
             parsed.enable_auto_update = False
+        elif low in ("--list-components",):
+            parsed.list_components = True
+        elif low.startswith("--components="):
+            raw_c = arg.split("=", 1)[1].strip('"')
+            items = [x.strip() for x in raw_c.split(",") if x.strip()]
+            if parsed.components is None:
+                parsed.components = items
+            else:
+                parsed.components.extend(items)
+        elif low == "--components" and i + 1 < len(argv):
+            i += 1
+            items = [x.strip() for x in argv[i].strip('"').split(",") if x.strip()]
+            if parsed.components is None:
+                parsed.components = items
+            else:
+                parsed.components.extend(items)
+        elif low.startswith("--skip-components="):
+            raw_c = arg.split("=", 1)[1].strip('"')
+            items = [x.strip() for x in raw_c.split(",") if x.strip()]
+            if parsed.skip_components is None:
+                parsed.skip_components = items
+            else:
+                parsed.skip_components.extend(items)
+        elif low == "--skip-components" and i + 1 < len(argv):
+            i += 1
+            items = [x.strip() for x in argv[i].strip('"').split(",") if x.strip()]
+            if parsed.skip_components is None:
+                parsed.skip_components = items
+            else:
+                parsed.skip_components.extend(items)
         elif low in ("--check-updates",):
             parsed.check_updates = True
         elif low in ("--apply-update",):

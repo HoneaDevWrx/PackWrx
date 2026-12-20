@@ -51,6 +51,12 @@ def write_linux_install_index(receipt: InstallReceipt, root_prefix: Path | None 
     index_path = linux_install_index_path(receipt.appId, receipt.scope or "user", root_prefix=root_prefix)
     try:
         index_path.parent.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt" and receipt.scope == "machine":
+            for d in (index_path.parent.parent, index_path.parent):
+                try:
+                    os.chmod(d, 0o755)
+                except OSError:
+                    pass
         payload = {
             "appId": receipt.appId,
             "appName": receipt.appName,

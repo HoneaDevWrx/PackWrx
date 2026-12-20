@@ -197,6 +197,7 @@ class ThemeConfig(BaseModel):
         "vibegalaxy-cli",
         "cmakevis",
         "pkgman",
+        "neuralstudio",
         "obsidian-dark",
         "daylight-light",
     ] = "honeadevwrx"

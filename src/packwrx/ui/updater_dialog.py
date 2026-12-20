@@ -292,7 +292,7 @@ class UpdateDialog(QWidget):
                     self.update_btn.setVisible(False)
                     self.skip_btn.setVisible(False)
                     self.close_btn.setText("Close")
-                elif rc != 1223:
+                elif rc not in ((1223,) if os.name == "nt" else (1223, 126, 127)):
                     QMessageBox.critical(self, "Update Failed", f"Elevated updater exited with code {rc}.")
             except Exception as exc:
                 QMessageBox.critical(self, "Elevation Failed", str(exc))

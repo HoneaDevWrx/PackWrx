@@ -234,15 +234,28 @@ def parse_remote_manifest(
             archive_spec = _parse_asset_dict(plat_obj, kind="archive")
 
     packages: dict[str, RemotePackageSpec] = {}
-    raw_pkgs = raw_data.get("packages") or {}
-    if isinstance(raw_pkgs, dict):
+    def _merge_packages(raw_pkgs: object) -> None:
+        if not isinstance(raw_pkgs, dict):
+            return
         for pkg_id, pkg_info in raw_pkgs.items():
+            if pkg_info is None:
+                packages.pop(str(pkg_id), None)
+                continue
             if not isinstance(pkg_info, dict):
                 continue
             pkg_ver = str(pkg_info.get("version") or version)
             pkg_asset = _parse_asset_dict(pkg_info, kind="archive")
             if pkg_asset is not None:
                 packages[str(pkg_id)] = RemotePackageSpec(id=str(pkg_id), version=pkg_ver, asset=pkg_asset)
+
+    has_published_platform = isinstance(plat_obj, dict) and (
+        archive_spec is not None
+        or installer_spec is not None
+        or isinstance(plat_obj.get("packages"), dict)
+    )
+    if has_published_platform:
+        _merge_packages(raw_data.get("packages"))
+        _merge_packages(plat_obj.get("packages"))
 
     return RemoteReleaseManifest(
         version=version,
