@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 from pathlib import Path
 from packwrx.engine.hooks import InstallContext, PackWrxHooks
@@ -30,3 +31,15 @@ class PackWrxSelfHooks(PackWrxHooks):
         if venv_dir.is_dir():
             ctx.log("Removing PackWrx managed .venv environment...")
             shutil.rmtree(venv_dir, ignore_errors=True)
+        # Also remove per-user fallback venv created when machine-scope install_dir is read-only.
+        fallback_venv: Path | None = None
+        if ctx.platform == "windows":
+            local_app_data = os.environ.get("LOCALAPPDATA")
+            if local_app_data:
+                fallback_venv = Path(local_app_data) / "PackWrx" / "venv"
+        else:
+            xdg_data = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+            fallback_venv = Path(xdg_data) / "packwrx" / "venv"
+        if fallback_venv and fallback_venv.is_dir():
+            ctx.log(f"Removing PackWrx per-user fallback environment at {fallback_venv}...")
+            shutil.rmtree(fallback_venv, ignore_errors=True)

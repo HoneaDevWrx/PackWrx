@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass(slots=True)
@@ -51,6 +51,10 @@ class RuntimeArgs:
     resume_state: str | None = None
     elevated_relaunch: bool = False
 
+    # Validation / diagnostics
+    unknown_args: list[str] = field(default_factory=list)
+    parse_errors: list[str] = field(default_factory=list)
+
 
 def parse_runtime_args(argv: list[str]) -> RuntimeArgs:
     """Parse runtime arguments (tolerates both GNU --flags and legacy Inno /FLAGS)."""
@@ -90,11 +94,18 @@ def parse_runtime_args(argv: list[str]) -> RuntimeArgs:
             val = arg.split("=", 1)[1].strip('"').lower()
             if val in ("user", "machine"):
                 parsed.scope = val
-        elif low == "--scope" and i + 1 < len(argv):
-            i += 1
-            val = argv[i].strip('"').lower()
-            if val in ("user", "machine"):
-                parsed.scope = val
+            else:
+                parsed.parse_errors.append(f"Invalid --scope value '{val}'. Expected 'user' or 'machine'.")
+        elif low == "--scope":
+            if i + 1 >= len(argv):
+                parsed.parse_errors.append("Missing value for --scope. Expected 'user' or 'machine'.")
+            else:
+                i += 1
+                val = argv[i].strip('"').lower()
+                if val in ("user", "machine"):
+                    parsed.scope = val
+                else:
+                    parsed.parse_errors.append(f"Invalid --scope value '{val}'. Expected 'user' or 'machine'.")
         elif low in ("--replace-existing", "--yes", "-y"):
             parsed.replace_existing = True
         elif low in ("--no-replace",):
@@ -112,13 +123,16 @@ def parse_runtime_args(argv: list[str]) -> RuntimeArgs:
                 parsed.components = items
             else:
                 parsed.components.extend(items)
-        elif low == "--components" and i + 1 < len(argv):
-            i += 1
-            items = [x.strip() for x in argv[i].strip('"').split(",") if x.strip()]
-            if parsed.components is None:
-                parsed.components = items
+        elif low == "--components":
+            if i + 1 >= len(argv):
+                parsed.parse_errors.append("Missing value for --components.")
             else:
-                parsed.components.extend(items)
+                i += 1
+                items = [x.strip() for x in argv[i].strip('"').split(",") if x.strip()]
+                if parsed.components is None:
+                    parsed.components = items
+                else:
+                    parsed.components.extend(items)
         elif low.startswith("--skip-components="):
             raw_c = arg.split("=", 1)[1].strip('"')
             items = [x.strip() for x in raw_c.split(",") if x.strip()]
@@ -126,13 +140,16 @@ def parse_runtime_args(argv: list[str]) -> RuntimeArgs:
                 parsed.skip_components = items
             else:
                 parsed.skip_components.extend(items)
-        elif low == "--skip-components" and i + 1 < len(argv):
-            i += 1
-            items = [x.strip() for x in argv[i].strip('"').split(",") if x.strip()]
-            if parsed.skip_components is None:
-                parsed.skip_components = items
+        elif low == "--skip-components":
+            if i + 1 >= len(argv):
+                parsed.parse_errors.append("Missing value for --skip-components.")
             else:
-                parsed.skip_components.extend(items)
+                i += 1
+                items = [x.strip() for x in argv[i].strip('"').split(",") if x.strip()]
+                if parsed.skip_components is None:
+                    parsed.skip_components = items
+                else:
+                    parsed.skip_components.extend(items)
         elif low in ("--check-updates",):
             parsed.check_updates = True
         elif low in ("--apply-update",):
@@ -151,24 +168,36 @@ def parse_runtime_args(argv: list[str]) -> RuntimeArgs:
             parsed.remote_pass_stdin = True
         elif low.startswith("--remote-user="):
             parsed.remote_user = arg.split("=", 1)[1].strip('"')
-        elif low == "--remote-user" and i + 1 < len(argv):
-            i += 1
-            parsed.remote_user = argv[i].strip('"')
+        elif low == "--remote-user":
+            if i + 1 >= len(argv):
+                parsed.parse_errors.append("Missing value for --remote-user.")
+            else:
+                i += 1
+                parsed.remote_user = argv[i].strip('"')
         elif low.startswith("--remote-pass-env="):
             parsed.remote_pass_env = arg.split("=", 1)[1].strip('"')
-        elif low == "--remote-pass-env" and i + 1 < len(argv):
-            i += 1
-            parsed.remote_pass_env = argv[i].strip('"')
+        elif low == "--remote-pass-env":
+            if i + 1 >= len(argv):
+                parsed.parse_errors.append("Missing value for --remote-pass-env.")
+            else:
+                i += 1
+                parsed.remote_pass_env = argv[i].strip('"')
         elif low.startswith("--remote-key-env="):
             parsed.remote_key_env = arg.split("=", 1)[1].strip('"')
-        elif low == "--remote-key-env" and i + 1 < len(argv):
-            i += 1
-            parsed.remote_key_env = argv[i].strip('"')
+        elif low == "--remote-key-env":
+            if i + 1 >= len(argv):
+                parsed.parse_errors.append("Missing value for --remote-key-env.")
+            else:
+                i += 1
+                parsed.remote_key_env = argv[i].strip('"')
         elif low.startswith("--resume-state="):
             parsed.resume_state = arg.split("=", 1)[1].strip('"')
-        elif low == "--resume-state" and i + 1 < len(argv):
-            i += 1
-            parsed.resume_state = argv[i].strip('"')
+        elif low == "--resume-state":
+            if i + 1 >= len(argv):
+                parsed.parse_errors.append("Missing value for --resume-state.")
+            else:
+                i += 1
+                parsed.resume_state = argv[i].strip('"')
         elif low == "--elevated-relaunch":
             parsed.elevated_relaunch = True
         elif low in ("-v", "--version"):
@@ -177,28 +206,42 @@ def parse_runtime_args(argv: list[str]) -> RuntimeArgs:
             parsed.show_help = True
         elif low.startswith("--dir=") or low.startswith("/dir="):
             parsed.install_dir = arg.split("=", 1)[1].strip('"')
-        elif low == "--dir" and i + 1 < len(argv):
-            i += 1
-            parsed.install_dir = argv[i].strip('"')
+        elif low == "--dir":
+            if i + 1 >= len(argv):
+                parsed.parse_errors.append("Missing value for --dir.")
+            else:
+                i += 1
+                parsed.install_dir = argv[i].strip('"')
         elif low.startswith("--capture-screenshots="):
             parsed.capture_screenshots = arg.split("=", 1)[1].strip('"')
-        elif low == "--capture-screenshots" and i + 1 < len(argv):
-            i += 1
-            parsed.capture_screenshots = argv[i].strip('"')
+        elif low == "--capture-screenshots":
+            if i + 1 >= len(argv):
+                parsed.parse_errors.append("Missing value for --capture-screenshots.")
+            else:
+                i += 1
+                parsed.capture_screenshots = argv[i].strip('"')
         elif low.startswith("--manifest="):
             parsed.manifest_override = arg.split("=", 1)[1].strip('"')
-        elif low == "--manifest" and i + 1 < len(argv):
-            i += 1
-            parsed.manifest_override = argv[i].strip('"')
+        elif low == "--manifest":
+            if i + 1 >= len(argv):
+                parsed.parse_errors.append("Missing value for --manifest.")
+            else:
+                i += 1
+                parsed.manifest_override = argv[i].strip('"')
         elif low.startswith("--app-version="):
             parsed.app_version = arg.split("=", 1)[1].strip('"')
-        elif low == "--app-version" and i + 1 < len(argv):
-            i += 1
-            parsed.app_version = argv[i].strip('"')
+        elif low == "--app-version":
+            if i + 1 >= len(argv):
+                parsed.parse_errors.append("Missing value for --app-version.")
+            else:
+                i += 1
+                parsed.app_version = argv[i].strip('"')
         elif low == "--no-detect-existing":
             parsed.detect_existing = False
         elif low == "--detect-existing":
             parsed.detect_existing = True
+        else:
+            parsed.unknown_args.append(arg)
 
         i += 1
 

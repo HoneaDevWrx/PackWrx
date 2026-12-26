@@ -27,6 +27,10 @@ Copy-Item (Join-Path $RepoRoot "pyproject.toml") (Join-Path $PkgStage "pyproject
 Copy-Item (Join-Path $RepoRoot "LICENSE") (Join-Path $PkgStage "LICENSE") -Force
 Copy-Item (Join-Path $RepoRoot "README.md") (Join-Path $PkgStage "README.md") -Force
 Copy-Item (Join-Path $RepoRoot "LICENSE") (Join-Path $StageDir "LICENSE") -Force
+if (Test-Path (Join-Path $RepoRoot "THIRD-PARTY-NOTICES.txt")) {
+    Copy-Item (Join-Path $RepoRoot "THIRD-PARTY-NOTICES.txt") (Join-Path $PkgStage "THIRD-PARTY-NOTICES.txt") -Force
+    Copy-Item (Join-Path $RepoRoot "THIRD-PARTY-NOTICES.txt") (Join-Path $StageDir "THIRD-PARTY-NOTICES.txt") -Force
+}
 
 foreach ($folder in @("src", "docs", "examples", "assets")) {
     $srcFolder = Join-Path $RepoRoot $folder
@@ -43,6 +47,30 @@ Get-ChildItem -Path $PkgStage -Recurse -Directory -Force |
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText((Join-Path $StageDir ".packwrx-version"), $CleanVersion, $utf8NoBom)
+
+# Stamp release version into the staged copy only (leave git working tree clean)
+$Pep440Version = $CleanVersion
+if ($CleanVersion -match '^(\d+\.\d+\.\d+)-(\d+)(?:-(alpha|a|beta|b|rc)\.?(\d+))?$') {
+    $Pep440Version = "$($Matches[1]).$($Matches[2])"
+    if ($Matches[3]) {
+        $pre = switch ($Matches[3].ToLowerInvariant()) {
+            "alpha" { "a" }
+            "beta" { "b" }
+            default { $Matches[3].ToLowerInvariant() }
+        }
+        $Pep440Version += "$pre$($Matches[4])"
+    }
+}
+$StagedPyproject = Join-Path $PkgStage "pyproject.toml"
+$pyprojectRaw = [System.IO.File]::ReadAllText($StagedPyproject)
+$pyprojectStamped = [System.Text.RegularExpressions.Regex]::Replace($pyprojectRaw, '(?m)^version\s*=\s*"[^"]+"', "version = `"$Pep440Version`"")
+[System.IO.File]::WriteAllText($StagedPyproject, $pyprojectStamped, $utf8NoBom)
+$StagedInit = Join-Path $PkgStage "src\packwrx\__init__.py"
+if (Test-Path $StagedInit) {
+    $initRaw = [System.IO.File]::ReadAllText($StagedInit)
+    $initStamped = [System.Text.RegularExpressions.Regex]::Replace($initRaw, '(?m)^__version__\s*=\s*"[^"]+"', "__version__ = `"$CleanVersion`"")
+    [System.IO.File]::WriteAllText($StagedInit, $initStamped, $utf8NoBom)
+}
 
 $CmdWrapper = @'
 @echo off
@@ -84,7 +112,7 @@ if "!NEEDS_VENV!"=="1" (
   )
   "%VENV_PY%" -m pip install --upgrade pip
   if !ERRORLEVEL! NEQ 0 exit /b !ERRORLEVEL!
-  "%VENV_PY%" -m pip install --upgrade "%PACKWRX_HOME%\package"
+  "%VENV_PY%" -m pip install --upgrade --force-reinstall "%PACKWRX_HOME%\package"
   if !ERRORLEVEL! NEQ 0 exit /b !ERRORLEVEL!
   if exist "%PACKWRX_HOME%\.packwrx-version" (
     copy /y "%PACKWRX_HOME%\.packwrx-version" "%VENV_DIR%\.packwrx-version" >nul

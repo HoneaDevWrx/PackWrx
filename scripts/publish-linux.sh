@@ -21,6 +21,10 @@ cp "$REPO_ROOT/pyproject.toml" "$PKG_STAGE/pyproject.toml"
 cp "$REPO_ROOT/LICENSE" "$PKG_STAGE/LICENSE"
 cp "$REPO_ROOT/README.md" "$PKG_STAGE/README.md"
 cp "$REPO_ROOT/LICENSE" "$STAGE_DIR/LICENSE"
+if [[ -f "$REPO_ROOT/THIRD-PARTY-NOTICES.txt" ]]; then
+  cp "$REPO_ROOT/THIRD-PARTY-NOTICES.txt" "$PKG_STAGE/THIRD-PARTY-NOTICES.txt"
+  cp "$REPO_ROOT/THIRD-PARTY-NOTICES.txt" "$STAGE_DIR/THIRD-PARTY-NOTICES.txt"
+fi
 
 for folder in src docs examples assets; do
   if [[ -d "$REPO_ROOT/$folder" ]]; then
@@ -31,6 +35,25 @@ done
 find "$PKG_STAGE" -depth \( -name '__pycache__' -o -name '.pytest_cache' -o -name '.venv' -o -name 'build' -o -name 'dist' -o -name 'artifacts' -o -name '*.egg-info' \) -exec rm -rf {} +
 
 printf '%s' "$VERSION" > "$STAGE_DIR/.packwrx-version"
+
+# Stamp release version into staged copy only (leave git working tree clean)
+python3 - "$PKG_STAGE" "$VERSION" <<'PY'
+import pathlib, re, sys
+pkg = pathlib.Path(sys.argv[1])
+ver = sys.argv[2]
+pep = ver
+m = re.match(r'^(\d+\.\d+\.\d+)-(\d+)(?:-(alpha|a|beta|b|rc)\.?(\d+))?$', ver, re.I)
+if m:
+    pep = f"{m.group(1)}.{m.group(2)}"
+    if m.group(3):
+        pre = {'alpha': 'a', 'beta': 'b'}.get(m.group(3).lower(), m.group(3).lower())
+        pep += f"{pre}{m.group(4)}"
+pp = pkg / 'pyproject.toml'
+pp.write_text(re.sub(r'(?m)^version\s*=\s*"[^"]+"', f'version = "{pep}"', pp.read_text(encoding='utf-8')), encoding='utf-8')
+init_py = pkg / 'src' / 'packwrx' / '__init__.py'
+if init_py.is_file():
+    init_py.write_text(re.sub(r'(?m)^__version__\s*=\s*"[^"]+"', f'__version__ = "{ver}"', init_py.read_text(encoding='utf-8')), encoding='utf-8')
+PY
 
 cat > "$BIN_STAGE/packwrx" << 'EOF'
 #!/usr/bin/env bash
@@ -63,7 +86,7 @@ if [[ "$NEEDS_VENV" == "1" ]]; then
   mkdir -p "$(dirname "$VENV_DIR")"
   python3 -m venv "$VENV_DIR"
   "$VENV_PY" -m pip install --upgrade pip
-  "$VENV_PY" -m pip install --upgrade "$PACKWRX_HOME/package"
+  "$VENV_PY" -m pip install --upgrade --force-reinstall "$PACKWRX_HOME/package"
   if [[ -f "$PACKWRX_HOME/.packwrx-version" ]]; then
     cp "$PACKWRX_HOME/.packwrx-version" "$VENV_DIR/.packwrx-version"
   fi

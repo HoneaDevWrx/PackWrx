@@ -114,7 +114,7 @@ Start-Process -FilePath "$env:TEMP\packwrx-smoke\uninstall.exe" -ArgumentList @(
 # Export PackWrx Linux Online & Offline self-installers (.run + .7z)
 bash ./scripts/publish-linux.sh 2026.12.17-1 linux-x64
 ```
-> **Consumer App Tip:** When building installers from `CMakeVis`, `PkgMan`, or `VibeGalaxy` on Windows, set `$env:PACKWRX_PYTHON = 'D:\dev\jhonea\PackWrx\.venv\Scripts\python.exe'` so packaging scripts always use this PySide6-equipped environment.
+> **Consumer App Tip:** When building installers from `CMakeVis`, `PkgMan`, or `VibeGalaxy` on Windows, set `$env:PACKWRX_PYTHON = '<path-to-PackWrx>\.venv\Scripts\python.exe'` so packaging scripts always use this PySide6-equipped environment.
 
 ---
 

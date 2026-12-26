@@ -1,0 +1,46 @@
+THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
+PackWrx (Copyright (c) 2026 HoneaDevWrx — MIT License)
+
+This product includes or bundles the following third-party software components:
+
+-------------------------------------------------------------------------------
+1. PySide6 / Qt for Python & Qt 6 Libraries
+   License: GNU Lesser General Public License v3.0 (LGPL-3.0-only)
+   Source & License: https://www.qt.io/licensing/ | https://www.gnu.org/licenses/lgpl-3.0.html
+   Notice: PySide6 and Qt 6 are dynamically linked / bundled as separate shared
+   libraries. In compliance with LGPLv3 Section 4, users may replace or relink
+   the Qt/PySide6 libraries with modified versions and may reverse engineer
+   PackWrx solely to the extent permitted for debugging modifications to those
+   LGPLv3 libraries. Full LGPLv3 license text is available at the URL above.
+
+2. py7zr
+   License: GNU Lesser General Public License v2.1 or later (LGPL-2.1-or-later)
+   Source & License: https://github.com/miurahr/py7zr | https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html
+   Notice: Users may modify and replace py7zr within their Python environment
+   and reverse engineer strictly to debug such modifications under LGPLv2.1 §6.
+
+3. psutil
+   License: BSD 3-Clause License
+   Copyright (c) 2009, Giampaolo Rodola. All rights reserved.
+   Redistribution and use in source and binary forms, with or without
+   modification, are permitted provided that the conditions of the BSD
+   3-Clause License are met.
+   https://github.com/giampaolo/psutil/blob/master/LICENSE
+
+4. pydantic
+   License: MIT License
+   Copyright (c) 2017 to present Pydantic Services Inc. and individual contributors.
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files to deal in the Software
+   without restriction, including without limitation the rights to use, copy,
+   modify, merge, publish, distribute, sublicense, and/or sell copies.
+   https://github.com/pydantic/pydantic/blob/main/LICENSE
+
+5. PyInstaller (Bootloader)
+   License: GNU General Public License v2.0 with the PyInstaller Bootloader
+   Special Exception (allows commercial and proprietary packaged executables).
+   Source & License: https://github.com/pyinstaller/pyinstaller/blob/develop/COPYING.txt
+
+6. paramiko (optional SFTP extra)
+   License: GNU Lesser General Public License v2.1 or later (LGPL-2.1-or-later)
+   Source & License: https://github.com/paramiko/paramiko/blob/main/LICENSE

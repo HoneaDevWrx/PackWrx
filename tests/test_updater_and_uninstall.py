@@ -230,3 +230,91 @@ def test_self_updater_fallback_size_mismatch_and_uninstaller_corrupt_receipt(tmp
         InstallContext(manifest=manifest, bundle_dir=bundle, install_dir=inst, is_silent=True)
     )
     assert not (inst / ".hdw-install.json").exists()
+
+
+def test_parse_runtime_args_reports_unknown_invalid_scope_and_dangling_values() -> None:
+    from packwrx.engine.args import parse_runtime_args
+
+    bad = parse_runtime_args(["--bogus-flag", "--scope", "enterprise", "--dir"])
+    assert "--bogus-flag" in bad.unknown_args
+    assert any("--scope" in e for e in bad.parse_errors)
+    assert any("--dir" in e for e in bad.parse_errors)
+    assert bad.scope is None
+    assert bad.install_dir is None
+
+
+def test_uninstall_entry_safety_flags_and_explicit_uninstall(tmp_path: Path, monkeypatch, capsys) -> None:
+    from packwrx.runtime import uninstall_entry
+
+    inst = tmp_path / "app"
+    bundle = inst / ".packwrx"
+    bundle.mkdir(parents=True)
+    sentinel = inst / "keep-me.exe"
+    sentinel.write_text("binary", encoding="utf-8")
+    manifest = PackWrxManifest.model_validate(
+        {
+            "app": {"id": "com.example.safety", "name": "SafetyApp", "version": "2.3.4"},
+            "payload": {"main_executable": "keep-me.exe"},
+            "install": {
+                "shortcuts": {"start_menu": False, "desktop": False, "linux_desktop_entry": False},
+                "add_to_path": {"enabled": False},
+                "launch_after_install": {"enabled": False},
+            },
+        }
+    )
+    (bundle / "manifest.json").write_text(manifest.to_json(), encoding="utf-8")
+    import json
+    (inst / ".hdw-install.json").write_text(
+        json.dumps({"appId": "com.example.safety", "scope": "user", "files": ["keep-me.exe"]}),
+        encoding="utf-8",
+    )
+
+    # --help prints usage without removing files
+    assert uninstall_entry.main(["--help", "--dir", str(inst)]) == 0
+    assert "Options:" in capsys.readouterr().out
+    assert sentinel.is_file()
+
+    # --version prints version without removing files
+    assert uninstall_entry.main(["--version", "--dir", str(inst)]) == 0
+    assert "2.3.4" in capsys.readouterr().out
+    assert sentinel.is_file()
+
+    # Unknown flag returns 2 without removing files
+    assert uninstall_entry.main(["--check-update", "--dir", str(inst)]) == 2
+    assert sentinel.is_file()
+
+    # Headless no-args refuses silent uninstall
+    monkeypatch.setattr(uninstall_entry, "has_gui_display", lambda: False)
+    assert uninstall_entry.main(["--dir", str(inst)]) == 2
+    assert sentinel.is_file()
+
+    # Explicit --uninstall --silent succeeds and removes files
+    assert uninstall_entry.main(["--uninstall", "--silent", "--dir", str(inst)]) == 0
+    assert not sentinel.exists()
+
+
+def test_script_uninstallers_stop_processes_broadcast_path_and_clean_crontab(tmp_path: Path) -> None:
+    manifest = PackWrxManifest.model_validate(
+        {
+            "app": {"id": "com.honeadevwrx.test.cli", "name": "CliTest", "version": "1.0.0", "app_type": "cli"},
+            "payload": {
+                "main_executable": "cli.exe",
+                "linux_executable": "cli",
+                "close_processes": ["cli.exe", "helper.exe"],
+            },
+        }
+    )
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    inst = tmp_path / "inst"
+    inst.mkdir()
+    engine = InstallEngine(manifest, bundle)
+
+    ps_text = engine._write_windows_script_uninstaller(inst, "uninstall", manifest, "user").read_text(encoding="utf-8")
+    assert "Get-Process -Name $procName" in ps_text
+    assert "'cli'" in ps_text and "'helper'" in ps_text
+    assert "SendMessageTimeout" in ps_text and "0x001A" in ps_text
+
+    sh_text = engine._write_linux_script_uninstaller(inst, "uninstall", manifest, "user").read_text(encoding="utf-8")
+    assert "# packwrx-updater:{app_id}" in sh_text
+    assert "crontab" in sh_text

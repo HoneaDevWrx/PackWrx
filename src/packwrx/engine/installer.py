@@ -1191,11 +1191,26 @@ class InstallEngine:
             if scope == "machine"
             else "HKEY_CURRENT_USER\\Environment"
         )
+        close_stems: list[str] = []
+        for proc_name in manifest.payload.close_processes:
+            stem = Path(proc_name).stem.strip()
+            if stem and stem not in close_stems:
+                close_stems.append(stem)
+        stop_proc_lines = []
+        if close_stems:
+            proc_list_ps = ", ".join("'" + s.replace("'", "''") + "'" for s in close_stems)
+            stop_proc_lines = [
+                f"foreach ($procName in @({proc_list_ps})) {{",
+                "  Get-Process -Name $procName -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue",
+                "}",
+                "Start-Sleep -Milliseconds 300",
+            ]
         ps_script.write_text(
             "\n".join(
                 [
                     "$ErrorActionPreference = 'SilentlyContinue'",
                     "$dir = $PSScriptRoot",
+                    *stop_proc_lines,
                     "$receiptPath = Join-Path $dir '.hdw-install.json'",
                     "if (Test-Path -LiteralPath $receiptPath) {",
                     "  $r = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json",
@@ -1208,6 +1223,9 @@ class InstallEngine:
                     "    if ($raw) {",
                     "      $kept = ($raw -split ';' | Where-Object { $_ -and ($peList -notcontains $_.TrimEnd('\\/').ToLowerInvariant()) }) -join ';'",
                     "      [Microsoft.Win32.Registry]::SetValue($rkPath, 'Path', $kept, [Microsoft.Win32.RegistryValueKind]::ExpandString)",
+                    "      Add-Type -Namespace PackWrx -Name NativeMethods -MemberDefinition '[DllImport(\"user32.dll\", SetLastError = true, CharSet = CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);' -ErrorAction SilentlyContinue",
+                    "      $res = [UIntPtr]::Zero",
+                    "      [PackWrx.NativeMethods]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$res) | Out-Null",
                     "    }",
                     "  }",
                     "  if ($r.uninstallRegistryKey) {",
@@ -1277,6 +1295,13 @@ class InstallEngine:
                     "        if bm in txt and em in txt:",
                     "            prof.write_text(re.sub(rf'\\n?{re.escape(bm)}[\\s\\S]*?{re.escape(em)}\\n?', '\\n', txt).lstrip('\\n'), encoding='utf-8')",
                     "if app_id:",
+                    "    cron_bin = shutil.which('crontab')",
+                    "    marker = f'# packwrx-updater:{app_id}'",
+                    "    if scope == 'user' and cron_bin:",
+                    "        cur = subprocess.run([cron_bin, '-l'], capture_output=True, text=True, check=False)",
+                    "        if cur.returncode == 0 and marker in (cur.stdout or ''):",
+                    "            kept = [ln for ln in cur.stdout.splitlines() if marker not in ln]",
+                    "            subprocess.run([cron_bin, '-'], input=('\\n'.join(kept) + '\\n') if kept else '', text=True, capture_output=True, check=False)",
                     f"    idx_name = '{safe_id}.json'",
                     "    idx_p = (pathlib.Path('/var/lib/packwrx/installed') if scope == 'machine' else pathlib.Path.home() / '.local/share/packwrx/installed') / idx_name",
                     "    idx_p.unlink(missing_ok=True)",

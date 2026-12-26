@@ -23,6 +23,12 @@ _TERMINAL_FLAGS = {
     "--headless",
     "--tui",
     "--list-components",
+    "--status",
+    "--check-updates",
+    "--apply-update",
+    "--update-ui",
+    "--json",
+    "--uninstall",
     "-h",
     "--help",
     "/?",
@@ -117,6 +123,13 @@ def main(argv: list[str] | None = None) -> int:
     raw_argv = argv if argv is not None else sys.argv[1:]
     _ensure_windows_console_for_terminal(raw_argv)
     args = parse_runtime_args(raw_argv)
+    if args.parse_errors or args.unknown_args:
+        for err in args.parse_errors:
+            print(f"ERROR: {err}", file=sys.stderr)
+        if args.unknown_args:
+            print(f"ERROR: Unknown option(s): {' '.join(args.unknown_args)}", file=sys.stderr)
+        print("Run with --help for supported options.", file=sys.stderr)
+        return 2
     bundle_dir = _resolve_bundle_dir(args.manifest_override)
     manifest_path = (
         Path(args.manifest_override)
