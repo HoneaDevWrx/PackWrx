@@ -123,8 +123,13 @@ class WelcomePage(QWidget):
             ex_hdr = QLabel("PREVIOUS INSTALLATION DETECTED")
             ex_hdr.setStyleSheet(f"color: {theme.warning}; font-size: 11px; font-weight: 700; letter-spacing: 0.6px;")
             ex_lay.addWidget(ex_hdr)
+            ex_ver_label = (
+                f"v{ex.installed_version}"
+                if ex.installed_version and ex.installed_version.strip().lower() != "unknown"
+                else "an existing version"
+            )
             ex_txt = QLabel(
-                f"Found v{ex.installed_version} at {ex.install_dir}. "
+                f"Found {ex_ver_label} at {ex.install_dir}. "
                 "Old packages will need to be removed and replaced with the new version."
             )
             ex_txt.setStyleSheet(f"color: {theme.text_secondary}; font-size: 12px;")
@@ -556,6 +561,7 @@ class OptionsPage(QWidget):
         default_path: bool | None = None,
         default_auto_update: bool | None = None,
         default_replace: bool | None = None,
+        detect_existing: bool | None = None,
     ) -> None:
         super().__init__()
         self._manifest = manifest
@@ -563,6 +569,7 @@ class OptionsPage(QWidget):
         self._scope = initial_scope or manifest.install.scope
         self._existing_fn = existing_fn
         self._default_replace = default_replace
+        self._detect_existing = manifest.install.detect_existing_install if detect_existing is None else detect_existing
         self._existing_installations: list[ExistingInstallation] = []
         self._component_boxes: dict[str, QCheckBox] = {}
         self._updating_dir_programmatically = False
@@ -783,7 +790,7 @@ class OptionsPage(QWidget):
             self.space_label.setText("")
 
     def refresh_existing(self) -> None:
-        if not self._manifest.install.detect_existing_install:
+        if not self._detect_existing:
             self._existing_installations = []
             self.existing_card.setVisible(False)
             self.requirements_changed.emit()

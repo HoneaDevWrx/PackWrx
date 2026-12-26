@@ -208,8 +208,15 @@ def resolve_bundle_file(bundle_dir: Path, rel_or_abs: str | None) -> Path | None
             resolved_cand = p
         if (resolved_cand == resolved_root or resolved_root in resolved_cand.parents) and resolved_cand.is_file():
             return resolved_cand
-    if not getattr(sys, "frozen", False) and p.is_file():
-        return p
+    if not getattr(sys, "frozen", False):
+        if p.is_file():
+            return p
+        try:
+            rel_to_bundle = (bundle_dir / p).resolve()
+            if rel_to_bundle.is_file():
+                return rel_to_bundle
+        except OSError:
+            pass
     return None
 
 

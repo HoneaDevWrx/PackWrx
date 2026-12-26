@@ -92,7 +92,7 @@
     "icon": "../assets/packwrx-icon.svg",
     "logo": "../assets/packwrx-icon.svg",
     "show_publisher_footer": true,
-    "footer_text": "HoneaDevWrx · honeadevwrx.com · MIT Open Source",
+    "footer_text": "HoneaDevWrx · honeadevwrx.com",
     "footer_url": "https://www.honeadevwrx.com/products/packwrx"
   },
   "hooks": {

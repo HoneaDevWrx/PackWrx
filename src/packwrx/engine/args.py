@@ -29,6 +29,8 @@ class RuntimeArgs:
     show_version: bool = False
     show_help: bool = False
     manifest_override: str | None = None
+    app_version: str | None = None
+    detect_existing: bool | None = None
 
     # Updater / maintenance flags
     check_updates: bool = False
@@ -188,6 +190,15 @@ def parse_runtime_args(argv: list[str]) -> RuntimeArgs:
         elif low == "--manifest" and i + 1 < len(argv):
             i += 1
             parsed.manifest_override = argv[i].strip('"')
+        elif low.startswith("--app-version="):
+            parsed.app_version = arg.split("=", 1)[1].strip('"')
+        elif low == "--app-version" and i + 1 < len(argv):
+            i += 1
+            parsed.app_version = argv[i].strip('"')
+        elif low == "--no-detect-existing":
+            parsed.detect_existing = False
+        elif low == "--detect-existing":
+            parsed.detect_existing = True
 
         i += 1
 

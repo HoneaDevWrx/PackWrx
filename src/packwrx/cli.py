@@ -79,7 +79,19 @@ def _cmd_build(args: argparse.Namespace) -> int:
 def _cmd_preview(args: argparse.Namespace) -> int:
     manifest_file = Path(args.manifest).resolve()
     manifest = PackWrxManifest.from_file(manifest_file)
-    rt_args = RuntimeArgs(capture_screenshots=args.capture_screenshots)
+    if args.app_version:
+        manifest = manifest.model_copy(
+            update={"app": manifest.app.model_copy(update={"version": args.app_version})}
+        )
+    detect_existing: bool | None = (
+        False if (args.no_detect_existing or args.capture_screenshots) else None
+    )
+    rt_args = RuntimeArgs(
+        capture_screenshots=args.capture_screenshots,
+        install_dir=args.dir,
+        app_version=args.app_version,
+        detect_existing=detect_existing,
+    )
     return run_gui_installer(manifest, manifest_file.parent, rt_args)
 
 
@@ -274,6 +286,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_prv = sub.add_parser("preview", help="Preview the themed installer wizard UI without extracting")
     p_prv.add_argument("manifest", help="Path to packwrx.json manifest")
     p_prv.add_argument("--capture-screenshots", default=None, help="Save PNG screenshots of wizard pages to directory")
+    p_prv.add_argument("--version", dest="app_version", default=None, help="Override displayed app version in preview")
+    p_prv.add_argument("--dir", dest="dir", default=None, help="Override displayed default install directory in preview")
+    p_prv.add_argument("--no-detect-existing", action="store_true", help="Skip scanning machine for existing installations")
     p_prv.set_defaults(func=_cmd_preview)
 
     p_init = sub.add_parser("init", help="Create a starter packwrx.json manifest")

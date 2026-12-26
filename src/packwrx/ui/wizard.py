@@ -105,7 +105,13 @@ class InstallerWizard(QWidget):
         resume_state: dict[str, Any] | None = None,
     ) -> None:
         super().__init__()
-        self.manifest = manifest
+        self.manifest = (
+            manifest.model_copy(
+                update={"app": manifest.app.model_copy(update={"version": runtime_args.app_version})}
+            )
+            if runtime_args.app_version
+            else manifest
+        )
         self.bundle_dir = bundle_dir
         self.runtime_args = runtime_args
         self._resume_state = resume_state
@@ -170,9 +176,14 @@ class InstallerWizard(QWidget):
             if self.runtime_args.install_dir
             else default_install_dir(self.manifest, platform_name, scope=initial_scope)
         )
+        detect_existing = (
+            self.manifest.install.detect_existing_install
+            if self.runtime_args.detect_existing is None
+            else self.runtime_args.detect_existing
+        )
         initial_existing = (
             detect_existing_installations(self.manifest, target_dir=initial_dir, platform_name=platform_name)
-            if self.manifest.install.detect_existing_install
+            if detect_existing
             else []
         )
 
@@ -231,6 +242,7 @@ class InstallerWizard(QWidget):
             default_path=self.runtime_args.add_to_path,
             default_auto_update=self.runtime_args.enable_auto_update,
             default_replace=self.runtime_args.replace_existing,
+            detect_existing=detect_existing,
         )
         self.options_page.requirements_changed.connect(self._update_nav_buttons)
         self.options_page.scope_changed.connect(lambda _: self._update_nav_buttons())
