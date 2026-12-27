@@ -411,3 +411,40 @@ def test_run_sign_command_rejects_empty_and_strips_compound_windows_quotes(monke
     bundler._run_sign_command('signtool.exe /d="My App" /f="{file}"', target)
     assert "/d=My App" in captured
     assert f"/f={target}" in captured
+
+    with pytest.raises(ValueError, match="empty"):
+        bundler._run_sign_command('""', target)
+    with monkeypatch.context() as m:
+        m.setattr(bundler.os, "name", "posix")
+        with pytest.raises(ValueError, match="empty"):
+            bundler._run_sign_command("''", target)
+    captured.clear()
+    bundler._run_sign_command('signtool.exe /d "O\'Brien" /f "{file}"', target)
+    assert "O'Brien" in captured
+
+
+def test_round6_elevation_denylist_and_case_insensitive_last_wins(monkeypatch) -> None:
+    from packwrx.engine.elevation import _collect_secret_env_keys, _is_safe_secret_env_name
+
+    for blocked in ("QT_PLUGIN_PATH", "SSL_CERT_FILE", "HTTP_PROXY", "HOME", "DOTNET_ROOT"):
+        assert not _is_safe_secret_env_name(blocked), blocked
+        monkeypatch.setenv(blocked, "bad")
+
+    monkeypatch.setenv("FIRST_PW", "1")
+    monkeypatch.setenv("LAST_PW", "2")
+    monkeypatch.setenv("KEY_ENV", "k")
+    keys = _collect_secret_env_keys([
+        "--remote-pass-env=FIRST_PW",
+        "--REMOTE-PASS-ENV=LAST_PW",
+        "--remote-key-env", '"KEY_ENV"',
+        "--remote-pass-env=QT_PLUGIN_PATH",
+    ])
+    # Wait: QT_PLUGIN_PATH overrides last_by_flag['--remote-pass-env'], so it is dropped (not falling back to FIRST_PW)
+    assert keys == ["KEY_ENV"]
+
+    keys2 = _collect_secret_env_keys([
+        "--remote-pass-env=FIRST_PW",
+        "--REMOTE-PASS-ENV=LAST_PW",
+        "--remote-key-env", '"KEY_ENV"',
+    ])
+    assert keys2 == ["LAST_PW", "KEY_ENV"]

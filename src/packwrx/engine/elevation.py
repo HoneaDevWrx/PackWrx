@@ -256,7 +256,7 @@ def load_elevated_env_file(env_file: str | None, args: Any) -> None:
 
     if os.name == "nt":
         in_allowed_temp = env_p.parent == temp_root
-        if not in_allowed_temp and len(env_p.parents) >= 5:
+        if not in_allowed_temp and len(env_p.parents) == 6:
             # Support over-the-shoulder UAC elevation where elevated Admin has a different %TEMP%.
             in_allowed_temp = (
                 env_p.drive.lower() == temp_root.drive.lower()
@@ -265,7 +265,7 @@ def load_elevated_env_file(env_file: str | None, args: Any) -> None:
                 and env_p.parents[2].name.lower() == "appdata"
                 and env_p.parents[4].name.lower() == "users"
             )
-        if not in_allowed_temp:
+        if not in_allowed_temp or not env_p.is_file():
             return
     else:
         allowed_parents = {temp_root, Path("/tmp").resolve()}
