@@ -984,3 +984,45 @@ def test_save_updater_state_does_not_deadlock_inside_install_lock(tmp_path: Path
     elapsed = time.monotonic() - t0
     assert elapsed < 2.0
     assert load_updater_state(inst_dir, scope="user", app_id="com.example.lockfree").get("skippedVersion") == "1.2.3"
+
+
+def test_sftp_non_ascii_pin_raises_value_error_and_non_dict_updater_returns_unavailable(monkeypatch, tmp_path: Path) -> None:
+    import sys
+    import types
+    from packwrx.engine import updater
+    from packwrx.engine.remote import RuntimeCredentials, SftpRemoteClient
+    from packwrx.schema.manifest import OnlineConfig
+
+    class _FakeKey:
+        def asbytes(self) -> bytes:
+            return b"fake-key"
+
+    class _FakeTransport:
+        def __init__(self, _addr):
+            self.banner_timeout = 10
+        def start_client(self): pass
+        def get_remote_server_key(self): return _FakeKey()
+        def close(self): pass
+
+    fake_paramiko = types.ModuleType("paramiko")
+    fake_paramiko.Transport = _FakeTransport  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "paramiko", fake_paramiko)
+    cfg = OnlineConfig.model_validate(
+        {"enabled": True, "provider": "sftp", "host": "h.example.com", "auth": {"mode": "credentials", "host_key_sha256": "SHA256:ééé"}}
+    )
+    with pytest.raises(ValueError, match="non-ASCII"):
+        SftpRemoteClient(cfg, RuntimeCredentials(username="u", password="p")).fetch_manifest("linux")
+
+    class _FakeResp:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self, _n=-1): return b"[]"
+
+    class _FakeOpener:
+        def open(self, _req, timeout=10): return _FakeResp()
+
+    monkeypatch.setattr(updater, "_build_https_opener", lambda: _FakeOpener())
+    monkeypatch.setattr(updater, "detect_packwrx_install", lambda _roots=None: ("portable", None, None))
+    res = updater.check_for_updates(current_version="1.0.0")
+    assert res.status == "unavailable"

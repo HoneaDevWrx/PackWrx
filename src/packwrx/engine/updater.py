@@ -165,7 +165,15 @@ def check_for_updates(
             if len(raw) > _MAX_MANIFEST_BYTES:
                 raise ValueError(f"Update manifest exceeds {_MAX_MANIFEST_BYTES} byte limit")
             payload = json.loads(raw.decode("utf-8"))
-        release = payload.get("release") if isinstance(payload, dict) else None
+        if not isinstance(payload, dict):
+            return UpdateCheckResult(
+                status="unavailable",
+                current_version=cur_ver,
+                message="Update server returned an unexpected manifest format.",
+                install_kind=install_kind,
+                install_dir=install_dir,
+            )
+        release = payload.get("release")
         if not payload or not payload.get("configured") or not isinstance(release, dict):
             return UpdateCheckResult(
                 status="unavailable",

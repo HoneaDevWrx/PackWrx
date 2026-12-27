@@ -335,12 +335,35 @@ def _run_sign_command(sign_command: str, target_path: Path) -> None:
     import shlex
 
     target_str = str(target_path)
-    raw_parts = shlex.split(sign_command, posix=(os.name != "nt"))
+    if not sign_command or not sign_command.strip():
+        raise ValueError("Signing command template must not be empty.")
+    if os.name == "nt":
+        raw_parts: list[str] = []
+        buf: list[str] = []
+        quote_ch: str | None = None
+        for ch in sign_command:
+            if quote_ch is not None:
+                if ch == quote_ch:
+                    quote_ch = None
+                else:
+                    buf.append(ch)
+            elif ch in ('"', "'"):
+                quote_ch = ch
+            elif ch.isspace():
+                if buf:
+                    raw_parts.append("".join(buf))
+                    buf.clear()
+            else:
+                buf.append(ch)
+        if quote_ch is not None:
+            raise ValueError("Unclosed quote in signing command template.")
+        if buf:
+            raw_parts.append("".join(buf))
+    else:
+        raw_parts = shlex.split(sign_command, posix=True)
     parts: list[str] = []
     replaced = False
     for tok in raw_parts:
-        if os.name == "nt" and len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
-            tok = tok[1:-1]
         if "{file}" in tok:
             tok = tok.replace("{file}", target_str)
             replaced = True

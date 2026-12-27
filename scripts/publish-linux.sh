@@ -59,7 +59,13 @@ cat > "$BIN_STAGE/packwrx" << 'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 SOURCE="${BASH_SOURCE[0]}"
+_hops=0
 while [[ -L "$SOURCE" ]]; do
+  _hops=$((_hops + 1))
+  if (( _hops > 40 )); then
+    echo "Error: too many symlink levels resolving $SOURCE" >&2
+    exit 1
+  fi
   DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
   SOURCE="$(readlink "$SOURCE")"
   [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"

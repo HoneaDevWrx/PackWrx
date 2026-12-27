@@ -17,6 +17,9 @@ on:
         default: false
         type: boolean
 
+permissions:
+  contents: read
+
 jobs:
   prepare:
     name: Resolve Release Version
@@ -289,7 +292,7 @@ jobs:
           version = os.environ["RELEASE_VERSION"].strip()
           account = os.environ["AZURE_STORAGE_ACCOUNT"].strip()
           container = (os.environ.get("AZURE_STORAGE_CONTAINER") or "downloads").strip().strip("/")
-          base_url = (os.environ.get("PUBLIC_BASE_URL") or f"https://{account}.blob.core.windows.net/{container}").strip().rstrip("/")
+          base_url = ((os.environ.get("PUBLIC_BASE_URL") or "").strip() or f"https://{account}.blob.core.windows.net/{container}").rstrip("/")
           product = "packwrx"
 
           def describe(path: pathlib.Path):
@@ -437,14 +440,16 @@ jobs:
       - name: Delete workflow run artifacts
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GH_RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
-          ids="$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?per_page=100" --paginate \
+          ids="$(gh api "repos/$GH_REPO/actions/runs/$GH_RUN_ID/artifacts?per_page=100" --paginate \
             --jq '.artifacts[] | select(.expired == false) | .id')"
           failed=0
           for id in $ids; do
             echo "Deleting temporary release artifact $id"
-            if ! err="$(gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id" 2>&1)"; then
+            if ! err="$(gh api -X DELETE "repos/$GH_REPO/actions/artifacts/$id" 2>&1)"; then
               if echo "$err" | grep -qiE '404|Not Found'; then
                 echo "Artifact $id already deleted (404)."
               else

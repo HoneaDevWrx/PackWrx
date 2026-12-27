@@ -366,3 +366,48 @@ def test_step_sidebar_footer_button_handles_qt_clicked_bool(monkeypatch) -> None
     assert pub_btn is not None
     pub_btn.click()
     assert opened == ["https://www.honeadevwrx.com"]
+
+
+def test_elevation_rejects_dangerous_env_keys_and_non_json_suffix(tmp_path: Path, monkeypatch) -> None:
+    import json
+    import tempfile
+    from types import SimpleNamespace
+    from packwrx.engine.elevation import _collect_secret_env_keys, load_elevated_env_file
+
+    monkeypatch.setenv("PATH", "C:\\Windows")
+    monkeypatch.setenv("LD_PRELOAD", "/tmp/evil.so")
+    monkeypatch.setenv("PACKWRX_SAFE_TOKEN", "secret123")
+    keys = _collect_secret_env_keys([
+        "--remote-pass-env=PATH",
+        "--remote-key-env=LD_PRELOAD",
+        "--remote-pass-env=PACKWRX_SAFE_TOKEN",
+    ])
+    assert keys == ["PACKWRX_SAFE_TOKEN"]
+
+    fd, bad_name = tempfile.mkstemp(prefix="packwrx-env-", suffix=".txt")
+    os.close(fd)
+    Path(bad_name).write_text(json.dumps({"PACKWRX_SAFE_TOKEN": "should_not_load"}), encoding="utf-8")
+    try:
+        monkeypatch.delenv("PACKWRX_SAFE_TOKEN", raising=False)
+        args = SimpleNamespace(elevated_relaunch=True, remote_pass_env="PACKWRX_SAFE_TOKEN", remote_key_env=None)
+        load_elevated_env_file(bad_name, args)
+        assert os.environ.get("PACKWRX_SAFE_TOKEN") is None
+    finally:
+        Path(bad_name).unlink(missing_ok=True)
+
+
+def test_run_sign_command_rejects_empty_and_strips_compound_windows_quotes(monkeypatch, tmp_path: Path) -> None:
+    import subprocess
+    from packwrx.builder import bundler
+
+    target = tmp_path / "app.exe"
+    target.write_bytes(b"MZ")
+    with pytest.raises(ValueError, match="empty"):
+        bundler._run_sign_command("   ", target)
+
+    captured: list[str] = []
+    monkeypatch.setattr(bundler.os, "name", "nt")
+    monkeypatch.setattr(subprocess, "run", lambda parts, check=False: (captured.extend(parts), SimpleNamespace(returncode=0))[1])
+    bundler._run_sign_command('signtool.exe /d="My App" /f="{file}"', target)
+    assert "/d=My App" in captured
+    assert f"/f={target}" in captured

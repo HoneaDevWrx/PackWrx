@@ -246,8 +246,6 @@ class UpdateDialog(QWidget):
         self._check_worker.start()
 
     def _apply_status(self, status: AppUpdateStatus) -> None:
-        from packwrx.engine.security import is_safe_web_url
-
         self._status = status
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(100 if status.status == "up_to_date" else 0)

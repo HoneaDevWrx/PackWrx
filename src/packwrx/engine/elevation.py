@@ -97,6 +97,39 @@ def consume_handoff_state(path: str | Path, app_id: str) -> dict[str, Any]:
             pass
 
 
+def _is_safe_secret_env_name(name: str) -> bool:
+    import re
+
+    if not name or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+        return False
+    upper = name.upper()
+    if upper in {"PATH", "PATHEXT", "COMSPEC", "IFS", "ENV", "BASH_ENV", "NODE_OPTIONS", "PROMPT_COMMAND", "SHELLOPTS", "PS4"}:
+        return False
+    if upper.startswith(("LD_", "DYLD_", "PYTHON", "PERL", "RUBY")):
+        return False
+    return True
+
+
+def _resolve_windows_user_sid() -> str | None:
+    try:
+        proc = subprocess.run(
+            ["whoami", "/user", "/fo", "csv", "/nh"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode == 0 and proc.stdout:
+            line = proc.stdout.strip().splitlines()[0]
+            parts = [p.strip().strip('"') for p in line.split(",")]
+            if len(parts) >= 2 and parts[-1].startswith("S-1-"):
+                return parts[-1]
+    except OSError:
+        pass
+    return None
+
+
 def _collect_secret_env_keys(args: list[str]) -> list[str]:
     secret_keys: list[str] = []
     for idx, tok in enumerate(args):
@@ -105,7 +138,7 @@ def _collect_secret_env_keys(args: list[str]) -> list[str]:
                 secret_keys.append(args[idx + 1])
             elif tok.startswith(f"{flag}="):
                 secret_keys.append(tok.split("=", 1)[1])
-    return list(dict.fromkeys(k for k in secret_keys if k and os.environ.get(k)))
+    return list(dict.fromkeys(k for k in secret_keys if _is_safe_secret_env_name(k) and os.environ.get(k)))
 
 
 def _write_temp_env_file(secret_keys: list[str]) -> Path:
@@ -114,27 +147,41 @@ def _write_temp_env_file(secret_keys: list[str]) -> Path:
     fd, tmp_name = tempfile.mkstemp(prefix="packwrx-env-", suffix=".json")
     os.close(fd)
     env_file = Path(tmp_name)
-    if os.name != "nt":
-        os.chmod(env_file, 0o600)
-    else:
-        # Restrict ACL to the current user where icacls is available (best effort).
-        user = os.environ.get("USERNAME") or ""
-        if user:
-            domain = os.environ.get("USERDOMAIN") or ""
-            principal = f"{domain}\\{user}" if domain else user
-            try:
-                subprocess.run(
-                    ["icacls", str(env_file), "/inheritance:r", "/grant:r", f"{principal}:(R,W)"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    check=False,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-            except OSError:
-                pass
-    payload = {k: os.environ[k] for k in secret_keys if k in os.environ}
-    env_file.write_text(json.dumps(payload), encoding="utf-8")
-    return env_file
+    try:
+        if os.name != "nt":
+            os.chmod(env_file, 0o600)
+        else:
+            user_sid = _resolve_windows_user_sid()
+            grants: list[str] = []
+            if user_sid:
+                grants.extend(["/grant:r", f"*{user_sid}:(R,W)"])
+            else:
+                user = os.environ.get("USERNAME") or ""
+                domain = os.environ.get("USERDOMAIN") or ""
+                principal = f"{domain}\\{user}" if domain else user
+                if not principal:
+                    raise PermissionError("Cannot determine current Windows user to protect secret handoff file.")
+                grants.extend(["/grant:r", f"{principal}:(R,W)"])
+            # Also grant built-in Administrators read so over-the-shoulder UAC elevation can consume the handoff.
+            grants.extend(["/grant:r", "*S-1-5-32-544:(R)"])
+            proc = subprocess.run(
+                ["icacls", str(env_file), "/inheritance:r", *grants],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if proc.returncode != 0:
+                raise PermissionError(f"icacls failed (exit {proc.returncode}) while protecting secret handoff file.")
+        payload = {k: os.environ[k] for k in secret_keys if _is_safe_secret_env_name(k) and k in os.environ}
+        env_file.write_text(json.dumps(payload), encoding="utf-8")
+        return env_file
+    except Exception:
+        try:
+            env_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def load_elevated_env_file(env_file: str | None, args: Any) -> None:
@@ -144,11 +191,23 @@ def load_elevated_env_file(env_file: str | None, args: Any) -> None:
     if not getattr(args, "elevated_relaunch", False):
         return
     import json
+    import stat
 
-    env_p = Path(env_file).resolve()
-    temp_root = Path(tempfile.gettempdir()).resolve()
-    if env_p.parent != temp_root or not env_p.name.startswith("packwrx-env-"):
+    raw_p = Path(env_file)
+    if raw_p.is_symlink():
         return
+    env_p = raw_p.resolve()
+    temp_root = Path(tempfile.gettempdir()).resolve()
+    if env_p.parent != temp_root or not env_p.name.startswith("packwrx-env-") or env_p.suffix != ".json":
+        return
+
+    if os.name != "nt":
+        try:
+            st = env_p.lstat()
+            if not stat.S_ISREG(st.st_mode) or st.st_uid not in (0, os.getuid()):
+                return
+        except OSError:
+            return
 
     allowed_keys = {
         k
@@ -156,7 +215,7 @@ def load_elevated_env_file(env_file: str | None, args: Any) -> None:
             getattr(args, "remote_pass_env", None),
             getattr(args, "remote_key_env", None),
         )
-        if isinstance(k, str) and k
+        if isinstance(k, str) and _is_safe_secret_env_name(k)
     }
     try:
         loaded = json.loads(env_p.read_text(encoding="utf-8"))
@@ -268,21 +327,23 @@ def relaunch_elevated(
                 return ERROR_CANCELLED
             raise PermissionError(f"Windows UAC elevation failed (Win32 error {err}).")
 
-        if sei.hProcess:
-            try:
-                kernel32.WaitForSingleObject(sei.hProcess, INFINITE)
-                exit_code = wintypes.DWORD(1)
-                if kernel32.GetExitCodeProcess(sei.hProcess, ctypes.byref(exit_code)):
-                    return int(exit_code.value)
-                return 0
-            finally:
-                kernel32.CloseHandle(sei.hProcess)
-                if env_file_win is not None:
-                    try:
-                        env_file_win.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-        return 0
+        try:
+            if sei.hProcess:
+                try:
+                    kernel32.WaitForSingleObject(sei.hProcess, INFINITE)
+                    exit_code = wintypes.DWORD(1)
+                    if kernel32.GetExitCodeProcess(sei.hProcess, ctypes.byref(exit_code)):
+                        return int(exit_code.value)
+                    return 0
+                finally:
+                    kernel32.CloseHandle(sei.hProcess)
+            return 0
+        finally:
+            if env_file_win is not None:
+                try:
+                    env_file_win.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     # Linux / POSIX elevation via pkexec (GUI) or sudo (terminal/silent)
     if getattr(sys, "frozen", False):
