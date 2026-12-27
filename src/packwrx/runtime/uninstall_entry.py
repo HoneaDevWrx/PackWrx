@@ -48,8 +48,11 @@ def _usage_text(app_name: str | None = None, app_version: str | None = None) -> 
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = argv if argv is not None else sys.argv[1:]
-    _ensure_windows_console_for_terminal(raw_argv)
     args = parse_runtime_args(raw_argv)
+    _ensure_windows_console_for_terminal(
+        raw_argv,
+        force_console=bool(args.parse_errors or args.unknown_args),
+    )
 
     if args.parse_errors or args.unknown_args:
         for err in args.parse_errors:
@@ -185,7 +188,11 @@ def main(argv: list[str] | None = None) -> int:
 
     # Default action: Uninstall — NEVER wipe silently without explicit --uninstall in CLI/headless/no-GUI mode.
     exe_stem = Path(sys.executable).stem.lower() if getattr(sys, "frozen", False) else ""
-    is_dedicated_updater = exe_stem == "packwrx-updater"
+    dedicated_stems = {"packwrx-updater"}
+    updater_exe_name = manifest.online.auto_update.updater_executable_name
+    if updater_exe_name:
+        dedicated_stems.add(Path(updater_exe_name).stem.lower())
+    is_dedicated_updater = exe_stem in dedicated_stems
     use_headless = args.silent or args.headless or not has_gui_display()
 
     if not args.uninstall:

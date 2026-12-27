@@ -1430,7 +1430,7 @@ class InstallEngine:
 
         if uninstaller_path and uninstaller_path.suffix.lower() == ".exe":
             uninst_cmd = f'"{uninstaller_path}"'
-            quiet_cmd = f'"{uninstaller_path}" --silent'
+            quiet_cmd = f'"{uninstaller_path}" --uninstall --silent'
         elif uninstaller_path and uninstaller_path.suffix.lower() == ".ps1":
             uninst_cmd = f'powershell.exe -ExecutionPolicy Bypass -File "{uninstaller_path}"'
             quiet_cmd = uninst_cmd

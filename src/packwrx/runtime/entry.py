@@ -44,7 +44,7 @@ def _needs_windows_console(raw_argv: list[str]) -> bool:
     return False
 
 
-def _ensure_windows_console_for_terminal(raw_argv: list[str]) -> None:
+def _ensure_windows_console_for_terminal(raw_argv: list[str], *, force_console: bool = False) -> None:
     """Attach parent console or bind redirected stdio handles for frozen --windowed Windows exes."""
     if os.name != "nt" or not getattr(sys, "frozen", False):
         return
@@ -79,7 +79,7 @@ def _ensure_windows_console_for_terminal(raw_argv: list[str]) -> None:
 
         has_redirect = any(_is_valid_handle(sid) for sid in (STD_OUTPUT_HANDLE, STD_ERROR_HANDLE, STD_INPUT_HANDLE))
         if not has_redirect:
-            if not _needs_windows_console(raw_argv):
+            if not force_console and not _needs_windows_console(raw_argv):
                 return
             kernel32.AttachConsole(ATTACH_PARENT_PROCESS)
 
@@ -121,8 +121,11 @@ def _resolve_bundle_dir(manifest_override: str | None = None) -> Path:
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = argv if argv is not None else sys.argv[1:]
-    _ensure_windows_console_for_terminal(raw_argv)
     args = parse_runtime_args(raw_argv)
+    _ensure_windows_console_for_terminal(
+        raw_argv,
+        force_console=bool(args.parse_errors or args.unknown_args),
+    )
     if args.parse_errors or args.unknown_args:
         for err in args.parse_errors:
             print(f"ERROR: {err}", file=sys.stderr)

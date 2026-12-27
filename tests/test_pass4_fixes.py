@@ -565,3 +565,114 @@ def test_pass5_hooks_loader_supports_utf8_bom_profile_preserve(tmp_path: Path) -
     hooks.after_extract(ctx)
     updated = json.loads((inst / "install-profile.json").read_text(encoding="utf-8"))
     assert updated["defaultAirgap"] is False
+
+
+def test_windows_quiet_uninstall_cmd_includes_uninstall_flag(tmp_path: Path) -> None:
+    manifest = _make_manifest()
+    captured: dict[str, str] = {}
+    uninst = tmp_path / "uninstall.exe"
+    uninst.write_bytes(b"mz")
+    app_exe = tmp_path / "studio" / "app.exe"
+    app_exe.parent.mkdir(parents=True)
+    app_exe.write_bytes(b"mz")
+
+    def _fake_register_windows_uninstall(**kwargs):
+        captured["uninstaller_cmd"] = kwargs["uninstaller_cmd"]
+        captured["quiet_uninstall_cmd"] = kwargs["quiet_uninstall_cmd"]
+        return "HKCU\\Software\\Test"
+
+    engine = InstallEngine(manifest=manifest, bundle_dir=tmp_path)
+    ctx = SimpleNamespace(scope="user", create_desktop_shortcut=False, add_to_path=False)
+    with (
+        patch("packwrx.engine.installer.os.name", "nt"),
+        patch("packwrx.engine.installer.create_windows_shortcut", return_value=tmp_path / "noop.lnk"),
+        patch("packwrx.engine.installer.register_windows_uninstall", side_effect=_fake_register_windows_uninstall),
+    ):
+        engine._configure_windows(
+            manifest=manifest,
+            install_dir=tmp_path,
+            main_exe=app_exe,
+            uninstaller_path=uninst,
+            updater_path=None,
+            bundled_icon=None,
+            installed_files=["studio/app.exe"],
+            ctx=ctx,
+        )
+
+    assert captured["quiet_uninstall_cmd"] == f'"{uninst}" --uninstall --silent'
+    assert captured["uninstaller_cmd"] == f'"{uninst}"'
+
+
+def test_uninstall_entry_custom_updater_name_requires_uninstall_flag(tmp_path: Path) -> None:
+    from packwrx.runtime import uninstall_entry
+
+    manifest = PackWrxManifest.model_validate(
+        {
+            "app": {"id": "com.test.upd", "name": "UpdApp", "version": "1.0.0", "publisher": "Test"},
+            "payload": {"main_executable": "app.exe"},
+            "online": {
+                "enabled": True,
+                "provider": "url",
+                "url": "https://example.com/latest.json",
+                "auto_update": {
+                    "enabled": True,
+                    "mode": "notify",
+                    "interval_hours": 24,
+                    "updater_executable_name": "custom-updater.exe",
+                },
+            },
+        }
+    )
+    meta = tmp_path / ".packwrx"
+    meta.mkdir()
+    (meta / "manifest.json").write_text(manifest.model_dump_json(), encoding="utf-8")
+
+    with (
+        patch.object(sys, "frozen", True, create=True),
+        patch.object(sys, "executable", str(tmp_path / "custom-updater.exe")),
+        patch("packwrx.runtime.uninstall_entry.has_gui_display", return_value=True),
+    ):
+        rc = uninstall_entry.main(["--dir", str(tmp_path)])
+
+    assert rc == 2
+
+
+def test_ensure_windows_console_force_console_attaches_on_parse_error() -> None:
+    from packwrx.runtime import entry
+
+    attached: list[int] = []
+
+    class _K32:
+        def __init__(self):
+            self.GetStdHandle = self._fn(lambda _id: 0)
+            self.GetFileType = self._fn(lambda _h: 0)
+            self.AttachConsole = self._fn(lambda pid: (attached.append(pid), 1)[1])
+
+        @staticmethod
+        def _fn(cb):
+            class _Fn:
+                argtypes = None
+                restype = None
+
+                def __call__(self, *args):
+                    return cb(*args)
+
+            return _Fn()
+
+    fake_wintypes = SimpleNamespace(DWORD=int, BOOL=int)
+    fake_ctypes = SimpleNamespace(
+        WinDLL=lambda *_a, **_kw: _K32(),
+        c_void_p=lambda v=None: SimpleNamespace(value=v),
+        wintypes=fake_wintypes,
+    )
+    fake_msvcrt = SimpleNamespace(open_osfhandle=lambda *_a: -1)
+    with (
+        patch("packwrx.runtime.entry.os.name", "nt"),
+        patch.object(sys, "frozen", True, create=True),
+        patch.dict(sys.modules, {"ctypes": fake_ctypes, "ctypes.wintypes": fake_wintypes, "msvcrt": fake_msvcrt}),
+        patch("builtins.open", side_effect=OSError("no console")),
+    ):
+        entry._ensure_windows_console_for_terminal(["--unknown-flag"], force_console=True)
+
+    assert attached == [0xFFFFFFFF]
+

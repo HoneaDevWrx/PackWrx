@@ -92,7 +92,7 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "Installer failed with $($p.ExitCode)" }
           if (-not (Test-Path (Join-Path $target ".hdw-install.json"))) { throw "Missing receipt" }
           if (-not (Test-Path (Join-Path $target "bin\packwrx.cmd"))) { throw "Missing bin/packwrx.cmd" }
-          $pu = Start-Process -FilePath (Join-Path $target "uninstall.exe") -ArgumentList @('--silent') -Wait -PassThru
+          $pu = Start-Process -FilePath (Join-Path $target "uninstall.exe") -ArgumentList @('--uninstall', '--silent') -Wait -PassThru
           if ($pu.ExitCode -ne 0) { throw "Uninstaller failed with $($pu.ExitCode)" }
           Start-Sleep -Seconds 5
           if (Test-Path $target) { throw "Install directory was not cleanly removed: $target" }
@@ -166,7 +166,7 @@ jobs:
           "$SELF_RUN" --silent --no-launch --no-add-to-path --dir "$TARGET"
           test -f "$TARGET/.hdw-install.json"
           test -x "$TARGET/bin/packwrx"
-          "$TARGET/uninstall" --silent
+          "$TARGET/uninstall" --uninstall --silent
           test ! -d "$TARGET"
 
       - name: Upload Linux release artifacts

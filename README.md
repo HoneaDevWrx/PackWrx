@@ -108,7 +108,7 @@ pwsh -ExecutionPolicy Bypass -File .\scripts\publish-windows.ps1 -Version 2026.1
 
 # Silent install & uninstall smoke test (Windows)
 Start-Process -FilePath .\artifacts\PackWrx-Setup-2026.12.17-1-win-x64.exe -ArgumentList @('--silent','--no-launch','--no-add-to-path','--dir',"$env:TEMP\packwrx-smoke") -Wait
-Start-Process -FilePath "$env:TEMP\packwrx-smoke\uninstall.exe" -ArgumentList @('--silent') -Wait
+Start-Process -FilePath "$env:TEMP\packwrx-smoke\uninstall.exe" -ArgumentList @('--uninstall','--silent') -Wait
 ```
 ```bash
 # Export PackWrx Linux Online & Offline self-installers (.run + .7z)
