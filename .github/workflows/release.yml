@@ -181,47 +181,28 @@ jobs:
           if-no-files-found: error
 
   publish-release:
-    name: Publish Public GitHub Release
+    name: Publish Public GitHub Release (Notes Only)
     needs: [ prepare, release-windows, release-linux ]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: release-windows
-          path: release-assets
-      - uses: actions/download-artifact@v4
-        with:
-          name: release-linux
-          path: release-assets
-
-      - name: Strip internal .7z payloads & generate SHA256SUMS.txt
-        run: |
-          cd release-assets
-          rm -f *.7z
-          sha256sum * > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-
-      - name: Create GitHub Release
+      - name: Create GitHub Release (Binaries Hosted Exclusively in Azure Blob Storage)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           name: PackWrx v${{ needs.prepare.outputs.version }}
           prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
           generate_release_notes: true
-          files: release-assets/*
           body: |
             ## PackWrx v${{ needs.prepare.outputs.version }}
 
             MIT License — Free & Open-Source Developer Tooling by HoneaDevWrx.
 
-            ### Installation
-            - **Windows Online Installer (`PackWrx-Online-Setup-${{ needs.prepare.outputs.version }}-win-x64.exe`):** Thin web installer supporting Per-User or Global (`Program Files` + UAC) installs and managed periodic SHA-256 updates.
-            - **Windows Offline Installer (`PackWrx-Setup-${{ needs.prepare.outputs.version }}-win-x64.exe`):** Full bundled self-installer with Per-User or Global UAC install and `packwrx update install` SHA-256 self-updates.
-            - **Linux Online Installer (`packwrx-online-installer-${{ needs.prepare.outputs.version }}-linux-x64.run`):** `chmod +x` and run for Per-User or Global (`/opt` + `pkexec`/`sudo`) network install.
-            - **Linux Offline Installer (`packwrx-installer-${{ needs.prepare.outputs.version }}-linux-x64.run`):** Full bundled Linux installer with XDG desktop/PATH integration.
-            - **Python Source (`pip`):** `pip install git+https://github.com/HoneaDevWrx/PackWrx.git`.
+            ### Downloads
+            All release installers are hosted exclusively in Azure Blob Storage (latest-only, superseded builds purged automatically):
+            - **Direct Downloads (Windows `.exe` & Linux `.run`, Online + Offline + SHA-256):** https://www.honeadevwrx.com/downloads#packwrx
+            - **Python Source (`pip`):** `pip install git+https://github.com/HoneaDevWrx/PackWrx.git`
 
   publish-blob-release:
     name: Publish Latest Release to Azure Blob Storage
@@ -386,3 +367,23 @@ jobs:
               az storage blob delete "${AUTH_ARGS[@]}" --container-name "$AZURE_STORAGE_CONTAINER" --name "$existing_blob" --only-show-errors
             fi
           done <<< "$EXISTING"
+
+  cleanup-artifacts:
+    name: Delete Temporary Release Artifacts
+    needs: [ release-windows, release-linux, publish-release, publish-blob-release ]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Delete workflow run artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ids="$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?per_page=100" --paginate \
+            --jq '.artifacts[] | select(.expired == false) | .id')"
+          for id in $ids; do
+            echo "Deleting temporary release artifact $id"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id" || true
+          done

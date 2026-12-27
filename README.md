@@ -118,6 +118,24 @@ bash ./scripts/publish-linux.sh 2026.12.17-1 linux-x64
 
 ---
 
+## CI & Azure Blob Publishing Configuration
+
+`.github/workflows/release.yml` publishes all Windows `.exe` and Linux `.run` installers (Online + Offline + internal `.7z` payloads) **exclusively to Azure Blob Storage** (`downloads/packwrx/`), completely purging superseded blobs. **Zero** GitHub Actions artifacts or Release binaries are retained (`cleanup-artifacts` always deletes run-scoped temporary artifacts, and GitHub Releases contain notes/links to `https://www.honeadevwrx.com/downloads#packwrx` only).
+
+| Type | Name | Required | Purpose |
+| :--- | :--- | :---: | :--- |
+| **Variable** | `AZURE_STORAGE_ACCOUNT` | Blob Release | Azure Storage account hosting direct-download blobs (`downloads/packwrx/`) |
+| **Variable** | `AZURE_STORAGE_CONTAINER` | Optional | Target Blob container name (default: `downloads`) |
+| **Variable** | `AZURE_DOWNLOADS_PUBLIC_BASE_URL` | Optional | Optional public CDN/custom domain base URL written into `latest.json` |
+| **Variable** | `ENABLE_AZURE_SIGNING` | Optional | `true`/`false` to sign Windows `.exe` installers with Azure Artifact Signing (enable once Identity profile is approved) |
+| **Variable** | `AZURE_SIGNING_ENDPOINT` | If signing | Azure Artifact Signing regional endpoint |
+| **Variable** | `AZURE_SIGNING_ACCOUNT` | If signing | Azure Artifact Signing account name |
+| **Variable** | `AZURE_SIGNING_PROFILE` | If signing | Azure Artifact Signing public-trust certificate profile name |
+| **Secret** | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | OIDC | Entra OIDC credentials shared by Artifact Signing & Blob upload |
+| **Secret** | `AZURE_STORAGE_CONNECTION_STRING` | Fallback | Blob upload/purge fallback when OIDC secrets are unset |
+
+---
+
 ## Documentation
 
 - [Architecture](docs/ARCHITECTURE.md)
