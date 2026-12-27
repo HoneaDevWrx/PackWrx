@@ -255,7 +255,8 @@ def test_relaunch_elevated_preserves_env_on_linux_and_handles_uac_cancel(tmp_pat
         )
         assert rc == 0
         assert captured
-        assert "PACKWRX_TEST_PW=s3cr3t" in captured[0]
+        assert "--preserve-env=PACKWRX_TEST_PW" in captured[0]
+        assert not any("s3cr3t" in tok for tok in captured[0])
 
     # Real Windows ShellExecuteExW 64-bit WinDLL path returns 1223 on ERROR_CANCELLED
     if os.name == "nt":

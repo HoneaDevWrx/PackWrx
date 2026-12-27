@@ -131,21 +131,30 @@ def load_updater_state(install_dir: Path, scope: str | None = None, app_id: str 
 
 
 def save_updater_state(install_dir: Path, state: dict[str, Any], scope: str | None = None, app_id: str = "") -> None:
+    import uuid
+    from packwrx.engine.security import acquire_install_lock
+
     eff_scope, eff_id = _resolve_scope_and_id(install_dir, scope=scope, app_id=app_id)
     sf = _state_file(install_dir, scope=eff_scope, app_id=eff_id, for_write=True)
+
+    def _write_atomic(target: Path) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, target)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+
     try:
-        sf.parent.mkdir(parents=True, exist_ok=True)
-        tmp = sf.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, sf)
-    except OSError:
+        with acquire_install_lock(eff_id or "packwrx-updater", scope=eff_scope, timeout_sec=5.0):
+            _write_atomic(sf)
+    except (OSError, TimeoutError):
         fallback = _user_state_file(install_dir, app_id=eff_id)
         if fallback != sf:
             try:
-                fallback.parent.mkdir(parents=True, exist_ok=True)
-                tmp = fallback.with_suffix(".json.tmp")
-                tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
-                os.replace(tmp, fallback)
+                _write_atomic(fallback)
             except OSError:
                 pass
 

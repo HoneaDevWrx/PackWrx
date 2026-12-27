@@ -16,6 +16,7 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Iterable
+import urllib.parse
 
 _WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
     {
@@ -48,6 +49,17 @@ _SENSITIVE_QUERY_PARAMS = (
 )
 
 _BUNDLE_OBFUSCATION_PEPPER = b"PackWrx-Bundle-Seal-v1::HoneaDevWrx"
+
+
+def is_safe_web_url(url: str | None) -> bool:
+    """Return True only when url uses an explicit http or https scheme with a host."""
+    if not url or not isinstance(url, str):
+        return False
+    stripped = url.strip()
+    if not stripped or any(ch in stripped for ch in ("\r", "\n", "\x00")):
+        return False
+    parsed = urllib.parse.urlparse(stripped)
+    return parsed.scheme.lower() in ("http", "https") and bool(parsed.netloc)
 
 
 def _norm_windows_path(value: str | Path) -> str:

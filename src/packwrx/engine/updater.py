@@ -303,9 +303,17 @@ def install_update(
 
     downloaded = download_and_verify_asset(res.asset)
     try:
-        args = [str(downloaded), "--silent", "--close-apps", "--no-restart", "--autoupdate"]
+        args = [str(downloaded), "--silent", "--close-apps", "--no-launch", "--autoupdate"]
         if res.install_dir:
             args.extend(["--dir", str(res.install_dir)])
+            try:
+                from packwrx.engine.receipt import InstallReceipt
+
+                rcpt = InstallReceipt.load(res.install_dir)
+                if rcpt and rcpt.scope in ("user", "machine"):
+                    args.extend(["--scope", rcpt.scope])
+            except Exception:
+                pass
 
         proc = subprocess.run(args, check=False)
         if proc.returncode != 0:

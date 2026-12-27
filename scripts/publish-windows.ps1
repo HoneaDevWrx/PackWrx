@@ -1,7 +1,8 @@
 param(
     [string]$Version = "1.0.0",
     [string]$Runtime = "win-x64",
-    [string]$OutputDir = ""
+    [string]$OutputDir = "",
+    [string]$PrebuiltHelper = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -153,12 +154,17 @@ Write-Host "Creating internal .7z release payload ($PayloadFileName)..." -Foregr
 Invoke-PackWrxCli @("archive", $StageDir, $PayloadPath, "--format", "7z")
 if (-not (Test-Path $PayloadPath)) { throw "Expected payload archive not found at $PayloadPath" }
 
+$helperArgs = @()
+if (-not [string]::IsNullOrWhiteSpace($PrebuiltHelper)) {
+    $helperArgs = @("--prebuilt-helper", $PrebuiltHelper)
+}
+
 Write-Host "Building PackWrx modern Windows Offline Installer ($OfflineFileName)..." -ForegroundColor Cyan
-Invoke-PackWrxCli @("build", $PackWrxManifest, "--version", $CleanVersion, "--archive", $PayloadPath, "--output-dir", $OutputDir, "--output-name", $OfflineFileName, "--platform", "windows")
+Invoke-PackWrxCli (@("build", $PackWrxManifest, "--version", $CleanVersion, "--archive", $PayloadPath, "--output-dir", $OutputDir, "--output-name", $OfflineFileName, "--platform", "windows") + $helperArgs)
 if (-not (Test-Path $OfflineExe)) { throw "Expected offline installer not found at $OfflineExe" }
 
 Write-Host "Building PackWrx modern Windows Online Installer ($OnlineFileName)..." -ForegroundColor Cyan
-Invoke-PackWrxCli @("build", $PackWrxManifest, "--version", $CleanVersion, "--online", "--output-dir", $OutputDir, "--output-name", $OnlineFileName, "--platform", "windows")
+Invoke-PackWrxCli (@("build", $PackWrxManifest, "--version", $CleanVersion, "--online", "--output-dir", $OutputDir, "--output-name", $OnlineFileName, "--platform", "windows") + $helperArgs)
 if (-not (Test-Path $OnlineExe)) { throw "Expected online installer not found at $OnlineExe" }
 
 $SumsLines = Get-ChildItem -Path $OutputDir -File |

@@ -205,14 +205,17 @@ def relaunch_elevated(
         "QT_QPA_PLATFORM",
         "DBUS_SESSION_BUS_ADDRESS",
     ]
-    # Preserve env vars referenced by --remote-pass-env / --remote-key-env across sudo env_reset
+    # Collect secret env var names referenced by --remote-pass-env / --remote-key-env.
+    # Never interpolate secret VALUES into pkexec/sudo argv (/proc/<pid>/cmdline, syslog).
+    secret_keys: list[str] = []
     for idx, tok in enumerate(relaunch_args):
         for flag in ("--remote-pass-env", "--remote-key-env"):
             if tok == flag and idx + 1 < len(relaunch_args):
-                passthrough_keys.append(relaunch_args[idx + 1])
+                secret_keys.append(relaunch_args[idx + 1])
             elif tok.startswith(f"{flag}="):
-                passthrough_keys.append(tok.split("=", 1)[1])
+                secret_keys.append(tok.split("=", 1)[1])
 
+    secret_keys = list(dict.fromkeys(k for k in secret_keys if k and os.environ.get(k)))
     env_pairs = ["PACKWRX_ELEVATED_ATTEMPT=1"]
     for key in dict.fromkeys(passthrough_keys):
         val = os.environ.get(key)
@@ -223,13 +226,39 @@ def relaunch_elevated(
     sudo = shutil.which("sudo")
 
     if gui_mode and pkexec:
-        proc = subprocess.run([pkexec, "env", *env_pairs, *cmd], check=False)
-        return int(proc.returncode)
+        env_file: Path | None = None
+        pk_cmd_args = list(relaunch_args)
+        try:
+            if secret_keys:
+                import json
+
+                fd, tmp_name = tempfile.mkstemp(prefix="packwrx-env-", suffix=".json")
+                os.close(fd)
+                env_file = Path(tmp_name)
+                os.chmod(env_file, 0o600)
+                payload = {k: os.environ[k] for k in secret_keys}
+                env_file.write_text(json.dumps(payload), encoding="utf-8")
+                pk_cmd_args.extend(["--env-file", str(env_file)])
+            if getattr(sys, "frozen", False):
+                pk_cmd = [sys.executable, *pk_cmd_args]
+            else:
+                mod = entry_module or "packwrx.runtime.entry"
+                pk_cmd = [sys.executable, "-m", mod, *pk_cmd_args]
+            proc = subprocess.run([pkexec, "env", *env_pairs, *pk_cmd], check=False)
+            return int(proc.returncode)
+        finally:
+            if env_file is not None:
+                try:
+                    env_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     if sudo:
         sudo_cmd = ["sudo"]
         if silent or not sys.stdin.isatty():
             sudo_cmd.append("-n")
+        if secret_keys:
+            sudo_cmd.append(f"--preserve-env={','.join(secret_keys)}")
         sudo_cmd.extend(["env", *env_pairs, *cmd])
         proc = subprocess.run(sudo_cmd, check=False)
         return int(proc.returncode)

@@ -49,6 +49,7 @@ class RuntimeArgs:
 
     # Elevation handoff flags
     resume_state: str | None = None
+    env_file: str | None = None
     elevated_relaunch: bool = False
 
     # Validation / diagnostics
@@ -198,6 +199,14 @@ def parse_runtime_args(argv: list[str]) -> RuntimeArgs:
             else:
                 i += 1
                 parsed.resume_state = argv[i].strip('"')
+        elif low.startswith("--env-file="):
+            parsed.env_file = arg.split("=", 1)[1].strip('"')
+        elif low == "--env-file":
+            if i + 1 >= len(argv):
+                parsed.parse_errors.append("Missing value for --env-file.")
+            else:
+                i += 1
+                parsed.env_file = argv[i].strip('"')
         elif low == "--elevated-relaunch":
             parsed.elevated_relaunch = True
         elif low in ("-v", "--version"):

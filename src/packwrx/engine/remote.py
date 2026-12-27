@@ -144,7 +144,7 @@ class RemoteReleaseManifest:
     source_format: str = "packwrx"
 
 
-def _parse_asset_dict(raw: Any, kind: str) -> RemoteAssetSpec | None:
+def _parse_asset_dict(raw: Any, kind: str, *, require_sha256: bool = True) -> RemoteAssetSpec | None:
     if not isinstance(raw, dict):
         return None
     loc = str(raw.get("url") or raw.get("path") or raw.get("location") or "").strip()
@@ -157,6 +157,8 @@ def _parse_asset_dict(raw: Any, kind: str) -> RemoteAssetSpec | None:
         size = 0
     if not loc or not name:
         return None
+    if require_sha256 and not sha:
+        raise ValueError(f"Missing required SHA-256 digest in remote manifest for {name}")
     if sha and (len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha)):
         raise ValueError(f"Invalid SHA-256 digest in remote manifest for {name}")
     return RemoteAssetSpec(file_name=Path(name).name, location=loc, size_bytes=size, sha256=sha, kind=kind)
@@ -352,10 +354,16 @@ class RemoteClient(ABC):
         expected_sha256: str = "",
         expected_size: int = 0,
         progress_cb: ProgressCallback | None = None,
+        *,
+        allow_unverified: bool = False,
     ) -> Path:
         """Stream chunks to a .part file, verify size & SHA-256, and atomically replace destination."""
         dest_dir.mkdir(parents=True, exist_ok=True)
         safe_name = Path(file_name).name
+        if not allow_unverified:
+            norm_sha = (expected_sha256 or "").strip().lower()
+            if not norm_sha or len(norm_sha) != 64 or any(c not in "0123456789abcdef" for c in norm_sha):
+                raise ValueError(f"Missing expected SHA-256 digest for {safe_name}")
         dest_path = dest_dir / safe_name
         part_path = dest_dir / f"{safe_name}.part"
         digest = hashlib.sha256()
@@ -385,7 +393,7 @@ class RemoteClient(ABC):
                 raise ValueError(
                     f"Size mismatch for {safe_name}: expected {expected_size} bytes, got {received}"
                 )
-            if expected_sha256:
+            if not allow_unverified or expected_sha256:
                 actual = digest.hexdigest().lower()
                 if actual != expected_sha256.strip().lower():
                     raise ValueError(
@@ -938,15 +946,31 @@ class SftpRemoteClient(RemoteClient):
         transport.banner_timeout = self.config.timeout_sec
         try:
             transport.start_client()
+            server_key = transport.get_remote_server_key()
             pinned = (self.config.auth.host_key_sha256 or "").strip().lower()
             if pinned:
-                server_key = transport.get_remote_server_key()
                 actual_fp = hashlib.sha256(server_key.asbytes()).hexdigest().lower()
                 actual_b64 = base64.b64encode(hashlib.sha256(server_key.asbytes()).digest()).decode("ascii").rstrip("=")
                 normalized_pin = pinned.removeprefix("sha256:")
                 if actual_fp != normalized_pin and actual_b64.lower() != normalized_pin:
                     raise ValueError(
                         f"SFTP host key verification failed for {self.host}: fingerprint mismatch."
+                    )
+            else:
+                known_hosts_path = Path.home() / ".ssh" / "known_hosts"
+                matched = False
+                if known_hosts_path.is_file() and hasattr(paramiko, "HostKeys"):
+                    host_keys = paramiko.HostKeys(str(known_hosts_path))
+                    lookup_host = self.host if self.port == 22 else f"[{self.host}]:{self.port}"
+                    entry = host_keys.lookup(lookup_host) or host_keys.lookup(self.host)
+                    if entry is not None:
+                        known_key = entry.get(server_key.get_name()) if hasattr(server_key, "get_name") else None
+                        if known_key is not None and known_key.asbytes() == server_key.asbytes():
+                            matched = True
+                if not matched:
+                    raise ValueError(
+                        f"SFTP host key verification failed for {self.host}: "
+                        "configure host_key_sha256 or add host to known_hosts."
                     )
 
             user = self.creds.username or os.environ.get("USER") or "anonymous"

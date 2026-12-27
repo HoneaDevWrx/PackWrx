@@ -143,10 +143,15 @@ def _normalize_linux_machine_metadata(install_dir: Path) -> None:
             pass
 
 
-def _spawn_windows_detached_delete(target_file: Path, working_dir: Path) -> None:
+def _spawn_windows_detached_delete(target_file: Path, working_dir: Path, wait_pid: int | None = None) -> None:
     if os.name != "nt":
         return
-    ps_script = _build_windows_self_delete_ps(target_file, working_dir, remove_empty_dir=False)
+    ps_script = _build_windows_self_delete_ps(
+        target_file,
+        working_dir,
+        remove_empty_dir=False,
+        wait_pid=wait_pid,
+    )
     b64 = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
     ps_exe = shutil.which("powershell") or "powershell.exe"
     cwd = working_dir if working_dir.is_dir() else Path(tempfile.gettempdir())
@@ -159,6 +164,18 @@ def _spawn_windows_detached_delete(target_file: Path, working_dir: Path) -> None
         close_fds=True,
         creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
     )
+
+
+def _cleanup_stale_old_binaries(install_dir: Path) -> None:
+    """Best-effort removal of orphaned .old-<pid>-* binaries left by prior Windows self-updates."""
+    if not install_dir.is_dir():
+        return
+    for entry in install_dir.glob(".old-*"):
+        if entry.is_file() and not entry.is_symlink():
+            try:
+                entry.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _cleanup_receipt_artifacts(
@@ -352,6 +369,7 @@ class InstallEngine:
         rollback_root: Path,
         idx: int,
         ctx: InstallContext,
+        backups: list[tuple[ExistingInstallation, Path]] | None = None,
     ) -> Path:
         """Back up an existing installation to rollback_root and cleanly remove old packages."""
         backup_dir = rollback_root / f"existing_{idx}"
@@ -390,6 +408,10 @@ class InstallEngine:
         meta_folder = src_dir / ".packwrx"
         if meta_folder.is_dir():
             shutil.copytree(meta_folder, backup_dir / ".packwrx", dirs_exist_ok=True)
+
+        # Register backup before deleting existing files so mid-removal failures still roll back.
+        if backups is not None:
+            backups.append((existing, backup_dir))
 
         # Remove tracked files first; OS integrations are unregistered only after new files deploy cleanly
         if receipt:
@@ -787,11 +809,11 @@ class InstallEngine:
 
             # 5. Atomic backup & clean removal of old packages + rollback protection
             install_dir.mkdir(parents=True, exist_ok=True)
+            _cleanup_stale_old_binaries(install_dir)
             if existing_list:
                 ctx.set_progress(73, "Backing up and removing previous installation...")
                 for idx, ex in enumerate(existing_list):
-                    bdir = self._backup_and_remove_existing(ex, install_dir, rollback_root, idx, ctx)
-                    backups.append((ex, bdir))
+                    self._backup_and_remove_existing(ex, install_dir, rollback_root, idx, ctx, backups=backups)
 
             if effective_manifest.install.cleanup_legacy_inno:
                 cleanup_legacy_inno_files(install_dir, log_cb=ctx.log)
@@ -916,7 +938,10 @@ class InstallEngine:
             if ctx.platform == "linux":
                 write_linux_install_index(receipt)
 
-            # Defer superseded OS integration cleanup until after the new receipt is committed on disk.
+            ctx.set_progress(97, "Running post-install hooks...")
+            self.hooks.after_install(ctx)
+
+            # Defer superseded OS integration cleanup until after the new receipt AND post-install hooks succeed.
             new_shortcuts = {s.lower() for s in shortcuts}
             new_symlinks = {s for s in symlinks}
             new_paths = {p.lower() if ctx.platform == "windows" else p for p in path_entries}
@@ -958,9 +983,6 @@ class InstallEngine:
                     remove_user_profile_block=(old_scope == "user" and not (effective_scope == "user" and bool(path_entries))),
                     remove_user_cron=(old_scope == "user" and not (effective_scope == "user" and auto_upd_active)),
                 )
-
-            ctx.set_progress(97, "Running post-install hooks...")
-            self.hooks.after_install(ctx)
 
             ctx.set_progress(100, "Installation complete.")
             ctx.log("Installation completed successfully.")
@@ -1062,7 +1084,7 @@ class InstallEngine:
                 tmp_old = dst.with_name(f".old-{os.getpid()}-{dst.name}")
                 os.replace(dst, tmp_old)
                 shutil.copy2(src, dst)
-                _spawn_windows_detached_delete(tmp_old, tmp_old.parent)
+                _spawn_windows_detached_delete(tmp_old, tmp_old.parent, wait_pid=os.getpid())
         else:
             tmp_new = dst.with_name(f".new-{os.getpid()}-{dst.name}")
             shutil.copy2(src, tmp_new)

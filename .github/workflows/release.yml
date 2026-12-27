@@ -28,12 +28,16 @@ jobs:
     steps:
       - name: Compute version and tag
         id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            RAW_VERSION="${{ inputs.version }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            RAW_VERSION="$INPUT_VERSION"
             VERSION="${RAW_VERSION#v}"
             TAG="v${VERSION}"
-            PRERELEASE="${{ inputs.prerelease }}"
+            PRERELEASE="$INPUT_PRERELEASE"
           else
             TAG="${GITHUB_REF_NAME}"
             VERSION="${TAG#v}"
@@ -75,12 +79,46 @@ jobs:
           python -m pip install -e ".[dev]"
           pytest -v
 
-      - name: Build PackWrx Windows Online & Offline Installers + Payload
+      - name: Azure OIDC Login (Optional Code Signing)
+        if: ${{ vars.ENABLE_AZURE_SIGNING == 'true' }}
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Build PackWrx Windows uninstaller helper for signing
+        if: ${{ vars.ENABLE_AZURE_SIGNING == 'true' }}
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          pwsh -ExecutionPolicy Bypass -File scripts/publish-windows.ps1 -Version $env:RELEASE_VERSION
+          python -m packwrx build-helper installer/packwrx.packwrx.json --version $env:RELEASE_VERSION --output-dir artifacts/helper --platform windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Sign PackWrx Windows uninstaller helper (Optional Azure Artifact Signing)
+        if: ${{ vars.ENABLE_AZURE_SIGNING == 'true' }}
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: ${{ github.workspace }}\artifacts\helper\uninstall.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Build PackWrx Windows Online & Offline Installers + Payload
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          ENABLE_AZURE_SIGNING: ${{ vars.ENABLE_AZURE_SIGNING }}
+        run: |
+          $extra = @()
+          if ($env:ENABLE_AZURE_SIGNING -eq 'true' -and (Test-Path 'artifacts/helper/uninstall.exe')) {
+            $extra = @('-PrebuiltHelper', (Resolve-Path 'artifacts/helper/uninstall.exe').Path)
+          }
+          pwsh -ExecutionPolicy Bypass -File scripts/publish-windows.ps1 -Version $env:RELEASE_VERSION @extra
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: E2E verify PackWrx Windows Offline Installer
@@ -96,14 +134,6 @@ jobs:
           if ($pu.ExitCode -ne 0) { throw "Uninstaller failed with $($pu.ExitCode)" }
           Start-Sleep -Seconds 5
           if (Test-Path $target) { throw "Install directory was not cleanly removed: $target" }
-
-      - name: Azure OIDC Login (Optional Code Signing)
-        if: ${{ vars.ENABLE_AZURE_SIGNING == 'true' }}
-        uses: azure/login@v3
-        with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
       - name: Sign Windows Online & Offline Installers (Optional Azure Artifact Signing)
         if: ${{ vars.ENABLE_AZURE_SIGNING == 'true' }}
@@ -188,11 +218,13 @@ jobs:
       contents: write
     steps:
       - name: Create GitHub Release (Binaries Hosted Exclusively in Azure Blob Storage)
+        if: ${{ needs.prepare.outputs.prerelease != 'true' }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.event_name == 'workflow_dispatch' && github.sha || '' }}
           name: PackWrx v${{ needs.prepare.outputs.version }}
-          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          prerelease: false
           generate_release_notes: true
           body: |
             ## PackWrx v${{ needs.prepare.outputs.version }}
@@ -204,10 +236,27 @@ jobs:
             - **Direct Downloads (Windows `.exe` & Linux `.run`, Online + Offline + SHA-256):** https://www.honeadevwrx.com/downloads#packwrx
             - **Python Source (`pip`):** `pip install git+https://github.com/HoneaDevWrx/PackWrx.git`
 
+      - name: Create GitHub Release (Prerelease notes only)
+        if: ${{ needs.prepare.outputs.prerelease == 'true' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.event_name == 'workflow_dispatch' && github.sha || '' }}
+          name: PackWrx v${{ needs.prepare.outputs.version }}
+          prerelease: true
+          generate_release_notes: true
+          body: |
+            ## PackWrx v${{ needs.prepare.outputs.version }} (Prerelease)
+
+            Prerelease builds are not published to the production latest-only Azure Blob Storage channel (`https://www.honeadevwrx.com/downloads#packwrx` serves the latest stable release).
+
   publish-blob-release:
     name: Publish Latest Release to Azure Blob Storage
     needs: [ prepare, release-windows, release-linux ]
-    if: ${{ vars.AZURE_STORAGE_ACCOUNT != '' && needs.prepare.outputs.prerelease != 'true' }}
+    if: ${{ needs.prepare.outputs.prerelease != 'true' }}
+    concurrency:
+      group: blob-publish-packwrx
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -325,6 +374,10 @@ jobs:
           AZURE_STORAGE_CONNECTION_STRING: ${{ secrets.AZURE_STORAGE_CONNECTION_STRING }}
         run: |
           set -euo pipefail
+          if [ -z "$AZURE_STORAGE_ACCOUNT" ]; then
+            echo "::error::AZURE_STORAGE_ACCOUNT repository variable is required for stable Blob releases."
+            exit 1
+          fi
           PREFIX="packwrx"
           if [ "$USE_OIDC" = "true" ]; then
             AUTH_ARGS=(--account-name "$AZURE_STORAGE_ACCOUNT" --auth-mode login)
@@ -335,8 +388,10 @@ jobs:
             exit 1
           fi
 
+          shopt -s nullglob
           KEEP_BLOBS=()
           for f in public-assets/*; do
+            [ -f "$f" ] || continue
             name="$(basename "$f")"
             if [ "$name" = "latest.json" ] || [ "$name" = "SHA256SUMS.txt" ]; then
               continue
@@ -352,7 +407,10 @@ jobs:
           KEEP_BLOBS+=("${PREFIX}/latest.json")
           az storage blob upload "${AUTH_ARGS[@]}" --container-name "$AZURE_STORAGE_CONTAINER" --name "${PREFIX}/latest.json" --file "public-assets/latest.json" --overwrite true --content-type "application/json; charset=utf-8" --content-cache-control "no-cache, no-store, must-revalidate" --only-show-errors
 
-          EXISTING="$(az storage blob list "${AUTH_ARGS[@]}" --container-name "$AZURE_STORAGE_CONTAINER" --prefix "${PREFIX}/" --query "[].name" -o tsv --only-show-errors)"
+          # Allow /api/downloads 60s cache window to roll before purging superseded blobs
+          sleep 65
+
+          EXISTING="$(az storage blob list "${AUTH_ARGS[@]}" --container-name "$AZURE_STORAGE_CONTAINER" --prefix "${PREFIX}/" --num-results '*' --query "[].name" -o tsv --only-show-errors)"
           while IFS= read -r existing_blob; do
             [ -z "$existing_blob" ] && continue
             keep="false"
@@ -364,7 +422,7 @@ jobs:
             done
             if [ "$keep" = "false" ]; then
               echo "Purging superseded blob: $existing_blob"
-              az storage blob delete "${AUTH_ARGS[@]}" --container-name "$AZURE_STORAGE_CONTAINER" --name "$existing_blob" --only-show-errors
+              az storage blob delete "${AUTH_ARGS[@]}" --container-name "$AZURE_STORAGE_CONTAINER" --name "$existing_blob" --delete-snapshots include --only-show-errors
             fi
           done <<< "$EXISTING"
 
@@ -383,7 +441,16 @@ jobs:
           set -euo pipefail
           ids="$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?per_page=100" --paginate \
             --jq '.artifacts[] | select(.expired == false) | .id')"
+          failed=0
           for id in $ids; do
             echo "Deleting temporary release artifact $id"
-            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id" || true
+            if ! err="$(gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id" 2>&1)"; then
+              if echo "$err" | grep -qiE '404|Not Found'; then
+                echo "Artifact $id already deleted (404)."
+              else
+                echo "::error::Failed deleting artifact $id: $err"
+                failed=1
+              fi
+            fi
           done
+          exit "$failed"

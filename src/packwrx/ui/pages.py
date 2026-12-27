@@ -1030,18 +1030,23 @@ class FinishPage(QWidget):
                 doc_btn = QPushButton("Open Documentation ↗")
                 doc_btn.setObjectName("GhostLinkBtn")
                 doc_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-                doc_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(manifest.app.docs_url or "")))
+                doc_btn.clicked.connect(lambda: self._open_safe_url(manifest.app.docs_url))
                 links_row.addWidget(doc_btn)
             if manifest.app.support_url:
                 sup_btn = QPushButton("Support Center ↗")
                 sup_btn.setObjectName("GhostLinkBtn")
                 sup_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-                sup_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(manifest.app.support_url or "")))
+                sup_btn.clicked.connect(lambda: self._open_safe_url(manifest.app.support_url))
                 links_row.addWidget(sup_btn)
             links_row.addStretch(1)
             layout.addLayout(links_row)
 
         layout.addStretch(1)
+
+    def _open_safe_url(self, url: str | None) -> None:
+        from packwrx.engine.security import is_safe_web_url
+        if is_safe_web_url(url):
+            QDesktopServices.openUrl(QUrl(url.strip()))
 
     def set_installed_version(self, version: str | None) -> None:
         ver = (version or "").strip() or self._manifest.app.version

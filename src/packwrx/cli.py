@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from packwrx import __version__
-from packwrx.builder.bundler import build_installer
+from packwrx.builder.bundler import build_helper, build_installer
 from packwrx.engine.archive import compute_sha256, create_archive_from_dir
 from packwrx.engine.args import RuntimeArgs
 from packwrx.engine.updater import (
@@ -71,8 +71,25 @@ def _cmd_build(args: argparse.Namespace) -> int:
         online_override=True if args.online else None,
         scope_override=args.scope,
         allow_scope_selection_override=True if args.allow_scope_selection else None,
+        prebuilt_helper=args.prebuilt_helper,
+        sign_command=args.sign_command,
     )
     print(f"Built PackWrx installer: {out}")
+    return 0
+
+
+def _cmd_build_helper(args: argparse.Namespace) -> int:
+    out = build_helper(
+        manifest_path=args.manifest,
+        output_dir=args.output_dir,
+        version_override=args.version,
+        platform_override=args.platform,
+        uninstaller_mode_override=args.uninstaller,
+        online_override=True if args.online else None,
+        sign_command=args.sign_command,
+        keep_workdir=args.keep_workdir,
+    )
+    print(f"Built PackWrx helper: {out}")
     return 0
 
 
@@ -280,8 +297,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_bld.add_argument("--online", action="store_true", help="Enable online installer mode in built bundle")
     p_bld.add_argument("--scope", choices=["user", "machine"], default=None, help="Override install scope")
     p_bld.add_argument("--allow-scope-selection", action="store_true", help="Allow user to pick user vs global install scope")
+    p_bld.add_argument("--prebuilt-helper", default=None, help="Path to prebuilt/signed uninstall or packwrx-updater binary to embed")
+    p_bld.add_argument("--sign-command", default=None, help="Optional command template to sign built helper binary (supports {file})")
     p_bld.add_argument("--keep-workdir", action="store_true", help="Keep temporary PyInstaller staging directory")
     p_bld.set_defaults(func=_cmd_build)
+
+    p_hlp = sub.add_parser("build-helper", help="Build standalone uninstall/updater helper binary for pre-signing before packwrx build")
+    p_hlp.add_argument("manifest", help="Path to packwrx.json manifest")
+    p_hlp.add_argument("--version", default=None, help="Override app version")
+    p_hlp.add_argument("--output-dir", default=None, help="Output directory for generated helper binary")
+    p_hlp.add_argument("--platform", choices=["windows", "linux"], default=None, help="Target OS flavor")
+    p_hlp.add_argument("--uninstaller", choices=["gui", "script", "none"], default=None, help="Override uninstaller mode")
+    p_hlp.add_argument("--online", action="store_true", help="Enable online updater mode")
+    p_hlp.add_argument("--sign-command", default=None, help="Optional command template to sign built helper binary (supports {file})")
+    p_hlp.add_argument("--keep-workdir", action="store_true", help="Keep temporary PyInstaller staging directory")
+    p_hlp.set_defaults(func=_cmd_build_helper)
 
     p_prv = sub.add_parser("preview", help="Preview the themed installer wizard UI without extracting")
     p_prv.add_argument("manifest", help="Path to packwrx.json manifest")

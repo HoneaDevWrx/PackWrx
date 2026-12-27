@@ -23,7 +23,7 @@ flowchart LR
 | Module | Responsibility |
 | :--- | :--- |
 | `packwrx.schema.manifest` | Pydantic v2 validation for `packwrx.json`, online providers, auth, auto-update, scope & safety regexes |
-| `packwrx.engine.security` | Install root validation, traversal/symlink-safe paths, secret redaction, Win32 DPAPI & POSIX AEAD credential sealing, exclusive app lock |
+| `packwrx.engine.security` | Install root validation, traversal/symlink-safe paths, secret redaction, Win32 DPAPI & POSIX local credential sealing (note: build-time `credentials.seal` is obfuscation only against end users — never embed privileged write/admin keys), exclusive app lock |
 | `packwrx.engine.elevation` | Admin/root checks, Win32 `ShellExecuteExW("runas")`, Linux `pkexec`/`sudo`, encrypted handoff state, loop guard |
 | `packwrx.engine.existing` | Existing installation discovery across receipts, default dirs, `HKCU`/`HKLM` Registry, Linux index, and legacy Inno files |
 | `packwrx.engine.remote` | Online transports (`https`/`http`, `ftp`/`ftps`, `sftp`, `azure_blob` SharedKey/SAS/Bearer, `aws_s3` SigV4) + `packwrx` & `hdw_downloads` manifests |

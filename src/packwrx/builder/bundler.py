@@ -330,6 +330,159 @@ def _expand_and_seal_online_auth(manifest: PackWrxManifest, bundle_dir: Path) ->
         manifest.online.azure_connection_string = None
 
 
+def _run_sign_command(sign_command: str, target_path: Path) -> None:
+    """Invoke an optional external signing command template on target_path."""
+    import shlex
+
+    formatted = sign_command.replace("{file}", str(target_path))
+    parts = shlex.split(formatted, posix=(os.name != "nt"))
+    if "{file}" not in sign_command:
+        parts.append(str(target_path))
+    proc = subprocess.run(parts, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"Signing command failed with exit code {proc.returncode} for {target_path}")
+
+
+def _build_helper_binary(
+    manifest: PackWrxManifest,
+    manifest_dir: Path,
+    out_dir: Path,
+    temp_root: Path,
+    target_platform: str,
+    ico_for_pe: Path | None,
+    ver_file: Path | None,
+    extra_hidden: list[str],
+    omit_excludes: set[str],
+    sign_command: str | None = None,
+) -> Path | None:
+    runtime_dir = Path(__file__).resolve().parents[1] / "runtime"
+    is_cli_target = manifest.app.app_type == "cli"
+    built: Path | None = None
+    if manifest.uninstaller.mode == "gui":
+        uninst_base = manifest.uninstaller.executable_name or "uninstall"
+        built = _run_pyinstaller(
+            entry_script=runtime_dir / "uninstall_entry.py",
+            exe_base_name=uninst_base,
+            dist_dir=out_dir,
+            work_dir=temp_root / "work_uninst",
+            spec_dir=temp_root / "spec_uninst",
+            add_datas=[],
+            icon_ico=ico_for_pe,
+            version_file=ver_file,
+            console=False,
+            uac_admin=False,
+            extra_hidden_imports=extra_hidden,
+            omit_excludes=omit_excludes,
+        )
+    elif manifest.online.enabled and manifest.online.auto_update.enabled:
+        upd_base = manifest.online.auto_update.updater_executable_name or "packwrx-updater"
+        upd_excludes = (
+            [
+                "PySide6",
+                "PySide6.QtSvg",
+                "packwrx.ui.assets",
+                "packwrx.ui.pages",
+                "packwrx.ui.updater_dialog",
+                "packwrx.ui.widgets",
+                "packwrx.ui.wizard",
+            ]
+            if is_cli_target
+            else []
+        )
+        built = _run_pyinstaller(
+            entry_script=runtime_dir / "uninstall_entry.py",
+            exe_base_name=upd_base,
+            dist_dir=out_dir,
+            work_dir=temp_root / "work_upd",
+            spec_dir=temp_root / "spec_upd",
+            add_datas=[],
+            icon_ico=ico_for_pe,
+            version_file=ver_file,
+            console=is_cli_target,
+            uac_admin=False,
+            extra_hidden_imports=extra_hidden,
+            omit_excludes=omit_excludes,
+            extra_excludes=upd_excludes,
+        )
+    if built is not None:
+        if os.name != "nt":
+            os.chmod(built, 0o755)
+        if sign_command:
+            _run_sign_command(sign_command, built)
+    return built
+
+
+def build_helper(
+    manifest_path: str | Path,
+    output_dir: str | Path | None = None,
+    version_override: str | None = None,
+    platform_override: str | None = None,
+    uninstaller_mode_override: str | None = None,
+    online_override: bool | None = None,
+    sign_command: str | None = None,
+    keep_workdir: bool = False,
+) -> Path:
+    """Build the standalone uninstaller/updater helper binary so CI can code-sign it before bundling."""
+    manifest_file = Path(manifest_path).resolve()
+    manifest_dir = manifest_file.parent
+    manifest = PackWrxManifest.from_file(manifest_file)
+    if version_override:
+        manifest.app.version = version_override.strip().lstrip("vV")
+    if uninstaller_mode_override:
+        manifest.uninstaller.mode = uninstaller_mode_override  # type: ignore[assignment]
+    if online_override is not None:
+        manifest.online.enabled = online_override
+    target_platform = platform_override or ("windows" if os.name == "nt" else "linux")
+
+    extra_hidden: list[str] = []
+    omit_excludes: set[str] = set()
+    if manifest.online.enabled and manifest.online.provider == "sftp":
+        if importlib.util.find_spec("paramiko") is None:
+            raise ImportError(
+                "Building an SFTP online helper requires paramiko (install via: pip install packwrx[sftp])."
+            )
+        extra_hidden.append("paramiko")
+        omit_excludes.add("cryptography")
+
+    out_dir = Path(output_dir).resolve() if output_dir else (manifest_dir / "dist").resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    temp_root = Path(tempfile.mkdtemp(prefix="packwrx-helper-"))
+    try:
+        ico_for_pe: Path | None = None
+        if manifest.branding.icon and target_platform == "windows":
+            src_icon = _resolve_manifest_relative(manifest_dir, manifest.branding.icon)
+            if src_icon and src_icon.is_file():
+                ico_for_pe = _convert_icon_to_ico_subprocess(src_icon, temp_root / "app.ico")
+        ver_file: Path | None = None
+        if target_platform == "windows":
+            helper_stem = (
+                (manifest.uninstaller.executable_name or "uninstall")
+                if manifest.uninstaller.mode == "gui"
+                else (manifest.online.auto_update.updater_executable_name or "packwrx-updater")
+            )
+            ver_file = write_windows_version_file(manifest, temp_root / "version_info.txt", f"{helper_stem}.exe")
+        built = _build_helper_binary(
+            manifest=manifest,
+            manifest_dir=manifest_dir,
+            out_dir=out_dir,
+            temp_root=temp_root,
+            target_platform=target_platform,
+            ico_for_pe=ico_for_pe,
+            ver_file=ver_file,
+            extra_hidden=extra_hidden,
+            omit_excludes=omit_excludes,
+            sign_command=sign_command,
+        )
+        if built is None:
+            raise RuntimeError("Manifest does not require a standalone uninstaller or updater helper binary.")
+        return built
+    finally:
+        if not keep_workdir:
+            shutil.rmtree(temp_root, ignore_errors=True)
+        else:
+            print(f"[PackWrx] Kept helper workdir: {temp_root}")
+
+
 def build_installer(
     manifest_path: str | Path,
     output_dir: str | Path | None = None,
@@ -343,6 +496,8 @@ def build_installer(
     online_override: bool | None = None,
     scope_override: str | None = None,
     allow_scope_selection_override: bool | None = None,
+    prebuilt_helper: str | Path | None = None,
+    sign_command: str | None = None,
 ) -> Path:
     """Package a manifest, payload archive (or online config), assets, and hooks into a single-file installer."""
     manifest_file = Path(manifest_path).resolve()
@@ -515,61 +670,35 @@ def build_installer(
         if target_platform == "windows":
             ver_file = write_windows_version_file(manifest, temp_root / "version_info.txt", final_filename)
 
-        # 5. Build standalone GUI uninstaller / updater binary
+        # 5. Build or copy prebuilt (e.g., code-signed) standalone GUI uninstaller / updater binary
         # Never embed --uac-admin on uninstall_entry.py so LeastPrivilege scheduled checks & Start Menu checks launch cleanly;
         # uninstall_entry elevates dynamically on demand via relaunch_elevated() for uninstall or apply_update.
-        if manifest.uninstaller.mode == "gui":
-            uninst_base = manifest.uninstaller.executable_name or "uninstall"
-            uninst_entry = runtime_dir / "uninstall_entry.py"
-            built_uninst = _run_pyinstaller(
-                entry_script=uninst_entry,
-                exe_base_name=uninst_base,
-                dist_dir=uninst_dir,
-                work_dir=temp_root / "work_uninst",
-                spec_dir=temp_root / "spec_uninst",
-                add_datas=[],
-                icon_ico=ico_for_pe,
-                version_file=ver_file,
-                console=False,
-                uac_admin=False,
-                extra_hidden_imports=extra_hidden,
-                omit_excludes=omit_excludes,
-            )
+        if prebuilt_helper:
+            helper_src = Path(prebuilt_helper).resolve()
+            if not helper_src.is_file():
+                raise FileNotFoundError(f"Prebuilt helper binary not found: {helper_src}")
+            if manifest.uninstaller.mode == "gui":
+                base_name = manifest.uninstaller.executable_name or "uninstall"
+            else:
+                base_name = manifest.online.auto_update.updater_executable_name or "packwrx-updater"
+            target_name = f"{base_name}.exe" if target_platform == "windows" and not base_name.lower().endswith(".exe") else base_name
+            helper_dst = uninst_dir / target_name
+            shutil.copy2(helper_src, helper_dst)
             if os.name != "nt":
-                os.chmod(built_uninst, 0o755)
-        elif manifest.online.enabled and manifest.online.auto_update.enabled:
-            # Build dedicated lightweight updater binary when uninstaller mode is script/none
-            upd_base = manifest.online.auto_update.updater_executable_name or "packwrx-updater"
-            upd_excludes = (
-                [
-                    "PySide6",
-                    "PySide6.QtSvg",
-                    "packwrx.ui.assets",
-                    "packwrx.ui.pages",
-                    "packwrx.ui.updater_dialog",
-                    "packwrx.ui.widgets",
-                    "packwrx.ui.wizard",
-                ]
-                if is_cli_target
-                else []
-            )
-            built_upd = _run_pyinstaller(
-                entry_script=runtime_dir / "uninstall_entry.py",
-                exe_base_name=upd_base,
-                dist_dir=uninst_dir,
-                work_dir=temp_root / "work_upd",
-                spec_dir=temp_root / "spec_upd",
-                add_datas=[],
-                icon_ico=ico_for_pe,
-                version_file=ver_file,
-                console=is_cli_target,
-                uac_admin=False,
-                extra_hidden_imports=extra_hidden,
+                os.chmod(helper_dst, 0o755)
+        else:
+            _build_helper_binary(
+                manifest=manifest,
+                manifest_dir=manifest_dir,
+                out_dir=uninst_dir,
+                temp_root=temp_root,
+                target_platform=target_platform,
+                ico_for_pe=ico_for_pe,
+                ver_file=ver_file,
+                extra_hidden=extra_hidden,
                 omit_excludes=omit_excludes,
-                extra_excludes=upd_excludes,
+                sign_command=sign_command,
             )
-            if os.name != "nt":
-                os.chmod(built_upd, 0o755)
 
         # 6. Build single-file installer executable wrapping bundle_dir
         installer_dist = temp_root / "dist_installer"

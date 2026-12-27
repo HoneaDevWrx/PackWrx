@@ -773,3 +773,112 @@ def test_parse_remote_manifest_prefers_platform_scoped_packages() -> None:
     assert lin.packages["studio-gui"].asset.file_name == "studio-linux.7z"
     assert win.packages["shared"].asset.file_name == "shared-fallback.7z"
     assert lin.packages["shared"].asset.file_name == "shared-fallback.7z"
+
+
+def test_missing_sha256_rejected_and_sftp_unpinned_unknown_rejected(tmp_path: Path, monkeypatch) -> None:
+    from packwrx.engine.remote import _parse_asset_dict, HttpRemoteClient
+    from packwrx.engine.security import is_safe_web_url
+
+    with pytest.raises(ValueError, match="Missing required SHA-256"):
+        _parse_asset_dict({"fileName": "app.7z", "url": "https://cdn.example.com/app.7z"}, "archive")
+
+    cfg = OnlineConfig.model_validate({"enabled": True, "provider": "https", "url": "https://cdn.example.com/demo"})
+    cli = HttpRemoteClient(cfg, RuntimeCredentials())
+    with pytest.raises(ValueError, match="Missing expected SHA-256"):
+        cli._stream_to_file(tmp_path, "app.7z", lambda on_chunk, _set_total: on_chunk(b"abc"), expected_sha256="")
+
+    assert is_safe_web_url("https://www.honeadevwrx.com/downloads")
+    assert is_safe_web_url("http://localhost:8080/notes")
+    assert not is_safe_web_url("file:///etc/passwd")
+    assert not is_safe_web_url("javascript:alert(1)")
+    assert not is_safe_web_url("ftp://example.com/file")
+
+    # Unpinned SFTP host not in known_hosts must reject
+    fake_paramiko = ModuleType("paramiko")
+
+    class FakeServerKey:
+        def get_name(self):
+            return "ssh-ed25519"
+
+        def asbytes(self):
+            return b"unknown-host-key"
+
+    class FakeTransport:
+        def __init__(self, addr):
+            self.banner_timeout = 30
+
+        def start_client(self):
+            pass
+
+        def get_remote_server_key(self):
+            return FakeServerKey()
+
+        def close(self):
+            pass
+
+    fake_paramiko.Transport = FakeTransport  # type: ignore[attr-defined]
+    fake_paramiko.SFTPClient = object()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "paramiko", fake_paramiko)
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
+    sftp_cfg = OnlineConfig.model_validate(
+        {"enabled": True, "provider": "sftp", "host": "unpinned.example.com", "auth": {"mode": "credentials"}}
+    )
+    sftp_cli = SftpRemoteClient(sftp_cfg, RuntimeCredentials(username="u", password="p"))
+    with pytest.raises(ValueError, match="known_hosts"):
+        sftp_cli.fetch_manifest("linux")
+
+
+def test_prebuilt_helper_and_sign_command(tmp_path: Path, monkeypatch) -> None:
+    import packwrx.builder.bundler as bundler
+
+    manifest_path = tmp_path / "packwrx.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "app": {"id": "com.example.hlp", "name": "Hlp", "version": "1.0.0"},
+                "payload": {"source_dir": "./src", "main_executable": "hlp.exe", "linux_executable": "hlp"},
+                "uninstaller": {"mode": "gui", "executable_name": "uninstall"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "hlp.exe").write_bytes(b"mz")
+    prebuilt = tmp_path / "signed-uninstall.exe"
+    prebuilt.write_bytes(b"SIGNED-HELPER")
+
+    seen_helper: list[bytes] = []
+    signed_calls: list[str] = []
+
+    def fake_run_pyinstaller(entry_script, exe_base_name, dist_dir, **kwargs):
+        out = dist_dir / f"{exe_base_name}.exe"
+        dist_dir.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"FAKE-PYI")
+        for src_p, _dst in kwargs.get("add_datas", []):
+            h = Path(src_p) / "uninstaller" / "uninstall.exe"
+            if h.is_file():
+                seen_helper.append(h.read_bytes())
+        return out
+
+    monkeypatch.setattr(bundler, "_run_pyinstaller", fake_run_pyinstaller)
+    monkeypatch.setattr(bundler, "_run_sign_command", lambda cmd, target: signed_calls.append(f"{cmd}::{target}"))
+
+    out = bundler.build_installer(
+        manifest_path,
+        output_dir=tmp_path / "out",
+        platform_override="windows",
+        prebuilt_helper=prebuilt,
+    )
+    assert out.is_file()
+    assert seen_helper == [b"SIGNED-HELPER"]
+
+    built_h = bundler.build_helper(
+        manifest_path,
+        output_dir=tmp_path / "helper_out",
+        platform_override="windows",
+        sign_command="echo sign {file}",
+    )
+    assert built_h.is_file()
+    assert len(signed_calls) == 1 and "echo sign {file}" in signed_calls[0]

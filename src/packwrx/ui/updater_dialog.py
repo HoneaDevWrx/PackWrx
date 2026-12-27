@@ -28,7 +28,7 @@ from packwrx.engine.online_updater import (
     check_installed_app_update,
     skip_version,
 )
-from packwrx.engine.security import resolve_bundle_file
+from packwrx.engine.security import is_safe_web_url, resolve_bundle_file
 from packwrx.schema.manifest import PackWrxManifest
 from packwrx.themes.presets import ResolvedTheme, resolve_theme
 from packwrx.themes.stylesheet import build_stylesheet
@@ -70,6 +70,25 @@ class _ApplyUpdateWorker(QThread):
             self.finished_result.emit(ok, msg)
         except Exception as exc:
             self.finished_result.emit(False, str(exc))
+
+
+class _ElevateUpdateWorker(QThread):
+    finished_code = Signal(int, str)
+
+    def __init__(self, install_dir: Path) -> None:
+        super().__init__()
+        self._install_dir = install_dir
+
+    def run(self) -> None:
+        try:
+            rc = relaunch_elevated(
+                ["--apply-update", "--dir", str(self._install_dir)],
+                gui_mode=True,
+                entry_module="packwrx.runtime.uninstall_entry",
+            )
+            self.finished_code.emit(rc, "")
+        except Exception as exc:
+            self.finished_code.emit(-1, str(exc))
 
 
 class UpdateDialog(QWidget):
@@ -264,8 +283,8 @@ class UpdateDialog(QWidget):
             self.close_btn.setText("Close")
 
     def _open_release_notes(self) -> None:
-        if self._status and self._status.release_notes_url:
-            QDesktopServices.openUrl(QUrl(self._status.release_notes_url))
+        if self._status and is_safe_web_url(self._status.release_notes_url):
+            QDesktopServices.openUrl(QUrl(self._status.release_notes_url.strip()))
 
     def _on_skip(self) -> None:
         if self._status and self._status.latest_version:
@@ -275,27 +294,19 @@ class UpdateDialog(QWidget):
     def _on_update_now(self) -> None:
         if not self._status or (self._apply_worker and self._apply_worker.isRunning()):
             return
+        if getattr(self, "_elevate_worker", None) and self._elevate_worker.isRunning():
+            return
 
         if self._status.scope == "machine" and not is_elevated():
-            try:
-                rc = relaunch_elevated(
-                    ["--apply-update", "--dir", str(self.install_dir)],
-                    gui_mode=True,
-                    entry_module="packwrx.runtime.uninstall_entry",
-                )
-                if rc == 0:
-                    self.title_lbl.setText("Update Complete")
-                    self.detail_lbl.setText(
-                        f"{self.manifest.app.effective_display_name} was updated cleanly."
-                    )
-                    self.progress_bar.setValue(100)
-                    self.update_btn.setVisible(False)
-                    self.skip_btn.setVisible(False)
-                    self.close_btn.setText("Close")
-                elif rc not in ((1223,) if os.name == "nt" else (1223, 126, 127)):
-                    QMessageBox.critical(self, "Update Failed", f"Elevated updater exited with code {rc}.")
-            except Exception as exc:
-                QMessageBox.critical(self, "Elevation Failed", str(exc))
+            self.update_btn.setEnabled(False)
+            self.skip_btn.setEnabled(False)
+            self.close_btn.setEnabled(False)
+            self.title_lbl.setText("Updating with administrator privileges...")
+            self.detail_lbl.setText("Waiting for the elevated updater to finish.")
+            self.progress_bar.setRange(0, 0)
+            self._elevate_worker = _ElevateUpdateWorker(self.install_dir)
+            self._elevate_worker.finished_code.connect(self._on_elevated_update_finished)
+            self._elevate_worker.start()
             return
 
         self.update_btn.setEnabled(False)
@@ -331,9 +342,43 @@ class UpdateDialog(QWidget):
             self.update_btn.setEnabled(True)
             self.skip_btn.setEnabled(True)
 
+    def _on_elevated_update_finished(self, rc: int, err: str) -> None:
+        self.progress_bar.setRange(0, 100)
+        self.close_btn.setEnabled(True)
+        if err:
+            self.title_lbl.setText("Elevation Failed")
+            self.detail_lbl.setText(err)
+            self.update_btn.setEnabled(True)
+            self.skip_btn.setEnabled(True)
+            QMessageBox.critical(self, "Elevation Failed", err)
+            return
+        if rc == 0:
+            self.title_lbl.setText("Update Complete")
+            self.detail_lbl.setText(
+                f"{self.manifest.app.effective_display_name} was updated cleanly."
+            )
+            self.progress_bar.setValue(100)
+            self.update_btn.setVisible(False)
+            self.skip_btn.setVisible(False)
+            self.close_btn.setText("Close")
+        elif rc in ((1223,) if os.name == "nt" else (1223, 126, 127)):
+            self.title_lbl.setText(f"Update Available: v{self._status.latest_version}" if self._status else "Update Available")
+            self.detail_lbl.setText("Administrator prompt was cancelled.")
+            self.update_btn.setEnabled(True)
+            self.skip_btn.setEnabled(True)
+        else:
+            self.title_lbl.setText("Update Failed")
+            self.detail_lbl.setText(f"Elevated updater exited with code {rc}.")
+            self.update_btn.setEnabled(True)
+            self.skip_btn.setEnabled(True)
+            QMessageBox.critical(self, "Update Failed", f"Elevated updater exited with code {rc}.")
+
     def closeEvent(self, event: QCloseEvent) -> None:
-        if (self._apply_worker is not None and self._apply_worker.isRunning()) or (
-            self._check_worker is not None and self._check_worker.isRunning()
+        elev = getattr(self, "_elevate_worker", None)
+        if (
+            (self._apply_worker is not None and self._apply_worker.isRunning())
+            or (self._check_worker is not None and self._check_worker.isRunning())
+            or (elev is not None and elev.isRunning())
         ):
             event.ignore()
             return

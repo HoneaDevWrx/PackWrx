@@ -28,7 +28,7 @@ Supported `online.provider` values:
 
 Authentication (`online.auth`):
 - `mode`: `"none"` | `"credentials"` | `"access_key"` | `"sas_token"` | `"bearer_token"` | `"ssh_key"`
-- Built-in keys/credentials support `${ENV_VAR}` placeholders expanded at `packwrx build` time, sealed into `credentials.seal`, and stripped from `manifest.json`.
+- Built-in keys/credentials support `${ENV_VAR}` placeholders expanded at `packwrx build` time, written into `credentials.seal` (**obfuscation only**, not cryptographic confidentiality against end users), and stripped from `manifest.json`. Never embed privileged write/admin S3 or Azure SharedKeys in public installers — use read-only SAS/public URLs or `require_user_prompt`.
 - Set `"require_user_prompt": true` to prompt the installing user for username/password/keys interactively in the GUI (`OnlineAuthPage`) or CLI (`--remote-user`, `--remote-pass-env`, `--remote-pass-stdin`, `--remote-key-env`).
 
 Periodic Auto-Updates (`online.auto_update`):
