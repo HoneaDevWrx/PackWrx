@@ -340,27 +340,33 @@ def _run_sign_command(sign_command: str, target_path: Path) -> None:
     if os.name == "nt":
         raw_parts: list[str] = []
         buf: list[str] = []
-        quote_ch: str | None = None
+        in_quote = False
+        in_tok = False
         for ch in sign_command:
-            if quote_ch is not None:
-                if ch == quote_ch:
-                    quote_ch = None
+            if in_quote:
+                if ch == '"':
+                    in_quote = False
                 else:
                     buf.append(ch)
-            elif ch in ('"', "'"):
-                quote_ch = ch
+            elif ch == '"':
+                in_quote = True
+                in_tok = True
             elif ch.isspace():
-                if buf:
+                if in_tok:
                     raw_parts.append("".join(buf))
                     buf.clear()
+                    in_tok = False
             else:
                 buf.append(ch)
-        if quote_ch is not None:
+                in_tok = True
+        if in_quote:
             raise ValueError("Unclosed quote in signing command template.")
-        if buf:
+        if in_tok:
             raw_parts.append("".join(buf))
     else:
         raw_parts = shlex.split(sign_command, posix=True)
+    if not raw_parts or not raw_parts[0].strip():
+        raise ValueError("Signing command template must not be empty.")
     parts: list[str] = []
     replaced = False
     for tok in raw_parts:

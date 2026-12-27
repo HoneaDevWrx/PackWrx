@@ -103,17 +103,63 @@ def _is_safe_secret_env_name(name: str) -> bool:
     if not name or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
         return False
     upper = name.upper()
-    if upper in {"PATH", "PATHEXT", "COMSPEC", "IFS", "ENV", "BASH_ENV", "NODE_OPTIONS", "PROMPT_COMMAND", "SHELLOPTS", "PS4"}:
+    if upper in {
+        "PATH",
+        "PATHEXT",
+        "COMSPEC",
+        "IFS",
+        "ENV",
+        "BASH_ENV",
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "PROMPT_COMMAND",
+        "SHELLOPTS",
+        "PS4",
+        "PSMODULEPATH",
+        "OPENSSL_CONF",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "GIT_SSH_COMMAND",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "SYSTEMROOT",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "CLASSPATH",
+    }:
         return False
-    if upper.startswith(("LD_", "DYLD_", "PYTHON", "PERL", "RUBY")):
+    if upper.startswith(("LD_", "DYLD_", "PYTHON", "PERL", "RUBY", "QT_", "QML2_", "DOTNET_", "COR_", "CORECLR_")):
         return False
     return True
 
 
+def _windows_system32_exe(exe_name: str) -> str:
+    sys_root = Path(os.environ.get("SystemRoot") or r"C:\Windows")
+    candidate = sys_root / "System32" / exe_name
+    return str(candidate) if candidate.is_file() else exe_name
+
+
 def _resolve_windows_user_sid() -> str | None:
+    import csv
+    import re
+
     try:
         proc = subprocess.run(
-            ["whoami", "/user", "/fo", "csv", "/nh"],
+            [_windows_system32_exe("whoami.exe"), "/user", "/fo", "csv", "/nh"],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
@@ -122,23 +168,30 @@ def _resolve_windows_user_sid() -> str | None:
         )
         if proc.returncode == 0 and proc.stdout:
             line = proc.stdout.strip().splitlines()[0]
-            parts = [p.strip().strip('"') for p in line.split(",")]
-            if len(parts) >= 2 and parts[-1].startswith("S-1-"):
-                return parts[-1]
+            parts = next(csv.reader([line]), [])
+            if len(parts) >= 2:
+                sid = parts[-1].strip()
+                if re.fullmatch(r"S-1-\d+(?:-\d+)+", sid):
+                    return sid
     except OSError:
         pass
     return None
 
 
 def _collect_secret_env_keys(args: list[str]) -> list[str]:
-    secret_keys: list[str] = []
+    last_by_flag: dict[str, str] = {}
     for idx, tok in enumerate(args):
+        low = tok.lower()
         for flag in ("--remote-pass-env", "--remote-key-env"):
-            if tok == flag and idx + 1 < len(args):
-                secret_keys.append(args[idx + 1])
-            elif tok.startswith(f"{flag}="):
-                secret_keys.append(tok.split("=", 1)[1])
-    return list(dict.fromkeys(k for k in secret_keys if _is_safe_secret_env_name(k) and os.environ.get(k)))
+            if low == flag and idx + 1 < len(args):
+                last_by_flag[flag] = args[idx + 1].strip().strip('"')
+            elif low.startswith(f"{flag}="):
+                last_by_flag[flag] = tok.split("=", 1)[1].strip().strip('"')
+    return list(
+        dict.fromkeys(
+            k for k in last_by_flag.values() if _is_safe_secret_env_name(k) and os.environ.get(k)
+        )
+    )
 
 
 def _write_temp_env_file(secret_keys: list[str]) -> Path:
@@ -165,7 +218,7 @@ def _write_temp_env_file(secret_keys: list[str]) -> Path:
             # Also grant built-in Administrators read so over-the-shoulder UAC elevation can consume the handoff.
             grants.extend(["/grant:r", "*S-1-5-32-544:(R)"])
             proc = subprocess.run(
-                ["icacls", str(env_file), "/inheritance:r", *grants],
+                [_windows_system32_exe("icacls.exe"), str(env_file), "/inheritance:r", *grants],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=False,
@@ -198,13 +251,35 @@ def load_elevated_env_file(env_file: str | None, args: Any) -> None:
         return
     env_p = raw_p.resolve()
     temp_root = Path(tempfile.gettempdir()).resolve()
-    if env_p.parent != temp_root or not env_p.name.startswith("packwrx-env-") or env_p.suffix != ".json":
+    if not env_p.name.startswith("packwrx-env-") or env_p.suffix != ".json":
         return
 
-    if os.name != "nt":
+    if os.name == "nt":
+        in_allowed_temp = env_p.parent == temp_root
+        if not in_allowed_temp and len(env_p.parents) >= 5:
+            # Support over-the-shoulder UAC elevation where elevated Admin has a different %TEMP%.
+            in_allowed_temp = (
+                env_p.drive.lower() == temp_root.drive.lower()
+                and env_p.parent.name.lower() == "temp"
+                and env_p.parents[1].name.lower() == "local"
+                and env_p.parents[2].name.lower() == "appdata"
+                and env_p.parents[4].name.lower() == "users"
+            )
+        if not in_allowed_temp:
+            return
+    else:
+        allowed_parents = {temp_root, Path("/tmp").resolve()}
+        if env_p.parent not in allowed_parents:
+            return
+        allowed_uids = {0, os.getuid()}
+        if os.getuid() == 0:
+            for uid_env in ("PKEXEC_UID", "SUDO_UID"):
+                raw_uid = (os.environ.get(uid_env) or "").strip()
+                if raw_uid.isdigit():
+                    allowed_uids.add(int(raw_uid))
         try:
             st = env_p.lstat()
-            if not stat.S_ISREG(st.st_mode) or st.st_uid not in (0, os.getuid()):
+            if not stat.S_ISREG(st.st_mode) or st.st_uid not in allowed_uids or (st.st_mode & 0o077) != 0:
                 return
         except OSError:
             return

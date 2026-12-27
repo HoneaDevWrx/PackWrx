@@ -127,7 +127,8 @@ def _parse_asset(raw: Any) -> RemoteAsset | None:
     name = str(raw.get("fileName") or "").strip()
     url = str(raw.get("url") or "").strip()
     sha = str(raw.get("sha256") or "").strip().lower()
-    size = int(raw.get("sizeBytes") or 0)
+    raw_size = raw.get("sizeBytes")
+    size = 0 if isinstance(raw_size, bool) or raw_size is None else int(raw_size)
     if not name or not url or not sha or len(sha) != 64:
         return None
     _validate_https_url(url)
@@ -185,7 +186,15 @@ def check_for_updates(
 
         latest_ver = str(release.get("version") or "").strip()
         notes_url = release.get("releaseNotesUrl")
-        assets = release.get("assets") or {}
+        assets = release.get("assets")
+        if not isinstance(assets, dict):
+            return UpdateCheckResult(
+                status="unavailable",
+                current_version=cur_ver,
+                message="Update server returned an unexpected assets format.",
+                install_kind=install_kind,
+                install_dir=install_dir,
+            )
         preferred_key = "windowsInstaller" if plat == "windows" else "linuxInstaller"
         fallback_key = "windowsOnlineInstaller" if plat == "windows" else "linuxOnlineInstaller"
         selected = _parse_asset(assets.get(preferred_key)) or _parse_asset(assets.get(fallback_key))

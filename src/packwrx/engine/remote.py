@@ -961,7 +961,7 @@ class SftpRemoteClient(RemoteClient):
                         f"SFTP host key verification failed for {self.host}: invalid non-ASCII fingerprint."
                     )
                 hex_ok = hmac.compare_digest(actual_fp.encode("ascii"), normalized_pin.lower().encode("ascii"))
-                b64_cand = normalized_pin[:-2] if normalized_pin.endswith("==") else (normalized_pin[:-1] if normalized_pin.endswith("=") else normalized_pin)
+                b64_cand = normalized_pin[:-1] if normalized_pin.endswith("=") else normalized_pin
                 b64_ok = (not b64_cand.endswith("=")) and hmac.compare_digest(actual_b64.encode("ascii"), b64_cand.encode("ascii"))
                 if not hex_ok and not b64_ok:
                     raise ValueError(
