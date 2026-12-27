@@ -246,10 +246,12 @@ class UpdateDialog(QWidget):
         self._check_worker.start()
 
     def _apply_status(self, status: AppUpdateStatus) -> None:
+        from packwrx.engine.security import is_safe_web_url
+
         self._status = status
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(100 if status.status == "up_to_date" else 0)
-        self.notes_btn.setVisible(bool(status.release_notes_url))
+        self.notes_btn.setVisible(is_safe_web_url(status.release_notes_url))
 
         if status.status == "update_available":
             self.title_lbl.setText(f"Update Available: v{status.latest_version}")

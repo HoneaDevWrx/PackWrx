@@ -165,6 +165,22 @@ def check_for_updates(
             if len(raw) > _MAX_MANIFEST_BYTES:
                 raise ValueError(f"Update manifest exceeds {_MAX_MANIFEST_BYTES} byte limit")
             payload = json.loads(raw.decode("utf-8"))
+        release = payload.get("release") if isinstance(payload, dict) else None
+        if not payload or not payload.get("configured") or not isinstance(release, dict):
+            return UpdateCheckResult(
+                status="unavailable",
+                current_version=cur_ver,
+                message="No direct-download PackWrx release is currently published on the server.",
+                install_kind=install_kind,
+                install_dir=install_dir,
+            )
+
+        latest_ver = str(release.get("version") or "").strip()
+        notes_url = release.get("releaseNotesUrl")
+        assets = release.get("assets") or {}
+        preferred_key = "windowsInstaller" if plat == "windows" else "linuxInstaller"
+        fallback_key = "windowsOnlineInstaller" if plat == "windows" else "linuxOnlineInstaller"
+        selected = _parse_asset(assets.get(preferred_key)) or _parse_asset(assets.get(fallback_key))
     except urllib.error.URLError as exc:
         return UpdateCheckResult(
             status="error",
@@ -181,23 +197,6 @@ def check_for_updates(
             install_kind=install_kind,
             install_dir=install_dir,
         )
-
-    release = payload.get("release") if isinstance(payload, dict) else None
-    if not payload or not payload.get("configured") or not isinstance(release, dict):
-        return UpdateCheckResult(
-            status="unavailable",
-            current_version=cur_ver,
-            message="No direct-download PackWrx release is currently published on the server.",
-            install_kind=install_kind,
-            install_dir=install_dir,
-        )
-
-    latest_ver = str(release.get("version") or "").strip()
-    notes_url = release.get("releaseNotesUrl")
-    assets = release.get("assets") or {}
-    preferred_key = "windowsInstaller" if plat == "windows" else "linuxInstaller"
-    fallback_key = "windowsOnlineInstaller" if plat == "windows" else "linuxOnlineInstaller"
-    selected = _parse_asset(assets.get(preferred_key)) or _parse_asset(assets.get(fallback_key))
 
     if not latest_ver:
         return UpdateCheckResult(

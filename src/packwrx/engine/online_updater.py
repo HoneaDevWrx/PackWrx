@@ -132,7 +132,6 @@ def load_updater_state(install_dir: Path, scope: str | None = None, app_id: str 
 
 def save_updater_state(install_dir: Path, state: dict[str, Any], scope: str | None = None, app_id: str = "") -> None:
     import uuid
-    from packwrx.engine.security import acquire_install_lock
 
     eff_scope, eff_id = _resolve_scope_and_id(install_dir, scope=scope, app_id=app_id)
     sf = _state_file(install_dir, scope=eff_scope, app_id=eff_id, for_write=True)
@@ -147,10 +146,11 @@ def save_updater_state(install_dir: Path, state: dict[str, Any], scope: str | No
             tmp.unlink(missing_ok=True)
             raise
 
+    # Atomic UUID temp file + os.replace avoids deadlocking inside acquire_install_lock()
+    # (called by apply_installed_app_update) and never fails on admin-owned ProgramData locks.
     try:
-        with acquire_install_lock(eff_id or "packwrx-updater", scope=eff_scope, timeout_sec=5.0):
-            _write_atomic(sf)
-    except (OSError, TimeoutError):
+        _write_atomic(sf)
+    except OSError:
         fallback = _user_state_file(install_dir, app_id=eff_id)
         if fallback != sf:
             try:

@@ -334,10 +334,19 @@ def _run_sign_command(sign_command: str, target_path: Path) -> None:
     """Invoke an optional external signing command template on target_path."""
     import shlex
 
-    formatted = sign_command.replace("{file}", str(target_path))
-    parts = shlex.split(formatted, posix=(os.name != "nt"))
-    if "{file}" not in sign_command:
-        parts.append(str(target_path))
+    target_str = str(target_path)
+    raw_parts = shlex.split(sign_command, posix=(os.name != "nt"))
+    parts: list[str] = []
+    replaced = False
+    for tok in raw_parts:
+        if os.name == "nt" and len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+            tok = tok[1:-1]
+        if "{file}" in tok:
+            tok = tok.replace("{file}", target_str)
+            replaced = True
+        parts.append(tok)
+    if not replaced:
+        parts.append(target_str)
     proc = subprocess.run(parts, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"Signing command failed with exit code {proc.returncode} for {target_path}")

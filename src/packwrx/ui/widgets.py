@@ -164,7 +164,7 @@ class StepSidebar(QFrame):
             pub_btn.setObjectName("GhostLinkBtn")
             pub_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             footer_url = manifest.branding.footer_url or manifest.app.publisher_url
-            def _open_footer(url: str = footer_url) -> None:
+            def _open_footer(_checked: bool = False, url: str = footer_url) -> None:
                 from packwrx.engine.security import is_safe_web_url
                 if is_safe_web_url(url):
                     QDesktopServices.openUrl(QUrl(url.strip()))

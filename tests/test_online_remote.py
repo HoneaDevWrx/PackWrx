@@ -882,3 +882,105 @@ def test_prebuilt_helper_and_sign_command(tmp_path: Path, monkeypatch) -> None:
     )
     assert built_h.is_file()
     assert len(signed_calls) == 1 and "echo sign {file}" in signed_calls[0]
+
+
+def test_run_sign_command_handles_spaces_and_quoted_args(tmp_path: Path, monkeypatch) -> None:
+    import packwrx.builder.bundler as bundler
+
+    target = tmp_path / "dir with spaces" / "uninstall.exe"
+    captured: list[list[str]] = []
+    monkeypatch.setattr(
+        bundler.subprocess,
+        "run",
+        lambda cmd, check=False: (captured.append(list(cmd)) or SimpleNamespace(returncode=0)),
+    )
+    bundler._run_sign_command('signtool sign /d "My App Name" "{file}"', target)
+    assert len(captured) == 1
+    assert captured[0] == ["signtool", "sign", "/d", "My App Name", str(target)]
+
+
+def test_sftp_host_key_base64_case_sensitivity_and_padding(tmp_path: Path, monkeypatch) -> None:
+    import base64
+    import hashlib
+    import types
+    import sys
+
+    key_bytes = b"ssh-ed25519-test-key-bytes-for-case-pin"
+    digest = hashlib.sha256(key_bytes).digest()
+    b64_padded = base64.b64encode(digest).decode("ascii")
+    # Flip case of first alpha char to ensure wrong-case base64 is rejected
+    wrong_case = "".join(
+        (ch.lower() if ch.isupper() else ch.upper()) if idx == next(i for i, c in enumerate(b64_padded) if c.isalpha()) else ch
+        for idx, ch in enumerate(b64_padded)
+    )
+
+    class FakeServerKey:
+        def asbytes(self):
+            return key_bytes
+
+    class FakeTransport:
+        def __init__(self, addr):
+            self.banner_timeout = 10
+
+        def start_client(self):
+            pass
+
+        def get_remote_server_key(self):
+            return FakeServerKey()
+
+        def auth_password(self, user, pw):
+            pass
+
+        def close(self):
+            pass
+
+    class FakeSftp:
+        def close(self):
+            pass
+
+        def open(self, *a, **kw):
+            raise FileNotFoundError("no manifest")
+
+    fake_paramiko = types.ModuleType("paramiko")
+    fake_paramiko.Transport = FakeTransport  # type: ignore[attr-defined]
+    fake_paramiko.SFTPClient = types.SimpleNamespace(from_transport=lambda t: FakeSftp())  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "paramiko", fake_paramiko)
+
+    # Wrong-case Base64 pin MUST fail
+    cfg_bad = OnlineConfig.model_validate(
+        {"enabled": True, "provider": "sftp", "host": "h.example.com", "auth": {"mode": "credentials", "host_key_sha256": f"SHA256:{wrong_case}"}}
+    )
+    with pytest.raises(ValueError, match="fingerprint mismatch"):
+        SftpRemoteClient(cfg_bad, RuntimeCredentials(username="u", password="p")).fetch_manifest("linux")
+
+    # Exact-case padded SHA256:<b64>= pin MUST pass host-key verification
+    cfg_ok = OnlineConfig.model_validate(
+        {"enabled": True, "provider": "sftp", "host": "h.example.com", "auth": {"mode": "credentials", "host_key_sha256": f"SHA256:{b64_padded}"}}
+    )
+    with pytest.raises(FileNotFoundError):
+        SftpRemoteClient(cfg_ok, RuntimeCredentials(username="u", password="p")).fetch_manifest("linux")
+
+
+def test_save_updater_state_does_not_deadlock_inside_install_lock(tmp_path: Path) -> None:
+    import time
+    from packwrx.engine.online_updater import load_updater_state, save_updater_state
+    from packwrx.engine.receipt import InstallReceipt
+    from packwrx.engine.security import acquire_install_lock
+
+    inst_dir = tmp_path / "app"
+    inst_dir.mkdir()
+    InstallReceipt(
+        appId="com.example.lockfree",
+        appName="LockFree",
+        version="1.0.0",
+        scope="user",
+        platform="windows" if os.name == "nt" else "linux",
+        installDir=str(inst_dir),
+        files=[],
+    ).save(inst_dir)
+    t0 = time.monotonic()
+    with acquire_install_lock("com.example.lockfree", scope="user"):
+        save_updater_state(inst_dir, {"skippedVersion": "1.2.3"}, scope="user", app_id="com.example.lockfree")
+    elapsed = time.monotonic() - t0
+    assert elapsed < 2.0
+    assert load_updater_state(inst_dir, scope="user", app_id="com.example.lockfree").get("skippedVersion") == "1.2.3"

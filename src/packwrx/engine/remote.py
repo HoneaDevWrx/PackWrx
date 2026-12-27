@@ -947,12 +947,18 @@ class SftpRemoteClient(RemoteClient):
         try:
             transport.start_client()
             server_key = transport.get_remote_server_key()
-            pinned = (self.config.auth.host_key_sha256 or "").strip().lower()
+            pinned = (self.config.auth.host_key_sha256 or "").strip()
             if pinned:
-                actual_fp = hashlib.sha256(server_key.asbytes()).hexdigest().lower()
-                actual_b64 = base64.b64encode(hashlib.sha256(server_key.asbytes()).digest()).decode("ascii").rstrip("=")
-                normalized_pin = pinned.removeprefix("sha256:")
-                if actual_fp != normalized_pin and actual_b64.lower() != normalized_pin:
+                digest = hashlib.sha256(server_key.asbytes()).digest()
+                actual_fp = digest.hex().lower()
+                actual_b64 = base64.b64encode(digest).decode("ascii").rstrip("=")
+                if pinned[:7].lower() == "sha256:":
+                    normalized_pin = pinned[7:].strip()
+                else:
+                    normalized_pin = pinned
+                hex_ok = hmac.compare_digest(actual_fp, normalized_pin.lower())
+                b64_ok = hmac.compare_digest(actual_b64, normalized_pin.rstrip("="))
+                if not hex_ok and not b64_ok:
                     raise ValueError(
                         f"SFTP host key verification failed for {self.host}: fingerprint mismatch."
                     )

@@ -1208,10 +1208,11 @@ class InstallEngine:
         scope: str,
     ) -> Path:
         ps_script = install_dir / f"{base_name}.ps1"
-        reg_root = (
-            "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"
+        reg_hive = "LocalMachine" if scope == "machine" else "CurrentUser"
+        reg_subkey = (
+            "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"
             if scope == "machine"
-            else "HKEY_CURRENT_USER\\Environment"
+            else "Environment"
         )
         close_stems: list[str] = []
         for proc_name in manifest.payload.close_processes:
@@ -1240,14 +1241,20 @@ class InstallEngine:
                     "  foreach ($sc in @($r.shortcuts)) { if ($sc -and (Test-Path -LiteralPath $sc)) { Remove-Item -LiteralPath $sc -Force } }",
                     "  $peList = @($r.pathEntries | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\\/').ToLowerInvariant() })",
                     "  if ($peList.Count -gt 0) {",
-                    f"    $rkPath = '{reg_root}'",
-                    "    $raw = [Microsoft.Win32.Registry]::GetValue($rkPath, 'Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)",
-                    "    if ($raw) {",
-                    "      $kept = ($raw -split ';' | Where-Object { $_ -and ($peList -notcontains $_.TrimEnd('\\/').ToLowerInvariant()) }) -join ';'",
-                    "      [Microsoft.Win32.Registry]::SetValue($rkPath, 'Path', $kept, [Microsoft.Win32.RegistryValueKind]::ExpandString)",
-                    "      Add-Type -Namespace PackWrx -Name NativeMethods -MemberDefinition '[DllImport(\"user32.dll\", SetLastError = true, CharSet = CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);' -ErrorAction SilentlyContinue",
-                    "      $res = [UIntPtr]::Zero",
-                    "      [PackWrx.NativeMethods]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$res) | Out-Null",
+                    f"    $rkEnv = [Microsoft.Win32.Registry]::{reg_hive}.OpenSubKey('{reg_subkey}', $true)",
+                    "    if ($null -ne $rkEnv) {",
+                    "      try {",
+                    "        $raw = $rkEnv.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)",
+                    "        if ($raw) {",
+                    "          $kept = ($raw -split ';' | Where-Object { $_ -and ($peList -notcontains $_.TrimEnd('\\/').ToLowerInvariant()) }) -join ';'",
+                    "          $rkEnv.SetValue('Path', $kept, [Microsoft.Win32.RegistryValueKind]::ExpandString)",
+                    "          Add-Type -Namespace PackWrx -Name NativeMethods -MemberDefinition '[DllImport(\"user32.dll\", SetLastError = true, CharSet = CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);' -ErrorAction SilentlyContinue",
+                    "          $res = [UIntPtr]::Zero",
+                    "          [PackWrx.NativeMethods]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$res) | Out-Null",
+                    "        }",
+                    "      } finally {",
+                    "        $rkEnv.Close()",
+                    "      }",
                     "    }",
                     "  }",
                     "  if ($r.uninstallRegistryKey) {",
@@ -1556,7 +1563,8 @@ class UninstallEngine:
                     f"{'HKLM' if scope == 'machine' else 'HKCU'}\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{self.manifest.app.id}"
                 )
 
-        # Remove .hdw-install.json and .packwrx metadata
+        # Remove .hdw-install.json, stale .old-* binaries, and .packwrx metadata
+        _cleanup_stale_old_binaries(self.install_dir)
         receipt_path = self.install_dir / RECEIPT_FILENAME
         if receipt_path.is_file():
             try:

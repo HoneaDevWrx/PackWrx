@@ -97,6 +97,82 @@ def consume_handoff_state(path: str | Path, app_id: str) -> dict[str, Any]:
             pass
 
 
+def _collect_secret_env_keys(args: list[str]) -> list[str]:
+    secret_keys: list[str] = []
+    for idx, tok in enumerate(args):
+        for flag in ("--remote-pass-env", "--remote-key-env"):
+            if tok == flag and idx + 1 < len(args):
+                secret_keys.append(args[idx + 1])
+            elif tok.startswith(f"{flag}="):
+                secret_keys.append(tok.split("=", 1)[1])
+    return list(dict.fromkeys(k for k in secret_keys if k and os.environ.get(k)))
+
+
+def _write_temp_env_file(secret_keys: list[str]) -> Path:
+    import json
+
+    fd, tmp_name = tempfile.mkstemp(prefix="packwrx-env-", suffix=".json")
+    os.close(fd)
+    env_file = Path(tmp_name)
+    if os.name != "nt":
+        os.chmod(env_file, 0o600)
+    else:
+        # Restrict ACL to the current user where icacls is available (best effort).
+        user = os.environ.get("USERNAME") or ""
+        if user:
+            domain = os.environ.get("USERDOMAIN") or ""
+            principal = f"{domain}\\{user}" if domain else user
+            try:
+                subprocess.run(
+                    ["icacls", str(env_file), "/inheritance:r", "/grant:r", f"{principal}:(R,W)"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except OSError:
+                pass
+    payload = {k: os.environ[k] for k in secret_keys if k in os.environ}
+    env_file.write_text(json.dumps(payload), encoding="utf-8")
+    return env_file
+
+
+def load_elevated_env_file(env_file: str | None, args: Any) -> None:
+    """Safely load allowlisted secret env keys from an elevated-relaunch temp handoff file."""
+    if not env_file:
+        return
+    if not getattr(args, "elevated_relaunch", False):
+        return
+    import json
+
+    env_p = Path(env_file).resolve()
+    temp_root = Path(tempfile.gettempdir()).resolve()
+    if env_p.parent != temp_root or not env_p.name.startswith("packwrx-env-"):
+        return
+
+    allowed_keys = {
+        k
+        for k in (
+            getattr(args, "remote_pass_env", None),
+            getattr(args, "remote_key_env", None),
+        )
+        if isinstance(k, str) and k
+    }
+    try:
+        loaded = json.loads(env_p.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            for k, v in loaded.items():
+                if isinstance(k, str) and isinstance(v, str) and k in allowed_keys:
+                    os.environ[k] = v
+    except Exception:
+        pass
+    finally:
+        try:
+            env_p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def relaunch_elevated(
     argv: list[str],
     gui_mode: bool = True,
@@ -112,17 +188,25 @@ def relaunch_elevated(
     relaunch_args = [a for a in argv if a != "--elevated-relaunch"]
     relaunch_args.append("--elevated-relaunch")
 
+    secret_keys = _collect_secret_env_keys(relaunch_args)
+
     if os.name == "nt":
         import ctypes
         from ctypes import wintypes
 
+        env_file_win: Path | None = None
+        win_relaunch_args = list(relaunch_args)
+        if secret_keys:
+            env_file_win = _write_temp_env_file(secret_keys)
+            win_relaunch_args.extend(["--env-file", str(env_file_win)])
+
         if getattr(sys, "frozen", False):
             exe = sys.executable
-            params_list = relaunch_args
+            params_list = win_relaunch_args
         else:
             exe = sys.executable
             mod = entry_module or "packwrx.runtime.entry"
-            params_list = ["-m", mod, *relaunch_args]
+            params_list = ["-m", mod, *win_relaunch_args]
 
         params_str = subprocess.list2cmdline(params_list)
 
@@ -174,6 +258,11 @@ def relaunch_elevated(
         ctypes.set_last_error(0)
         ok = shell32.ShellExecuteExW(ctypes.byref(sei))
         if not ok:
+            if env_file_win is not None:
+                try:
+                    env_file_win.unlink(missing_ok=True)
+                except OSError:
+                    pass
             err = ctypes.get_last_error()
             if err == ERROR_CANCELLED:
                 return ERROR_CANCELLED
@@ -188,6 +277,11 @@ def relaunch_elevated(
                 return 0
             finally:
                 kernel32.CloseHandle(sei.hProcess)
+                if env_file_win is not None:
+                    try:
+                        env_file_win.unlink(missing_ok=True)
+                    except OSError:
+                        pass
         return 0
 
     # Linux / POSIX elevation via pkexec (GUI) or sudo (terminal/silent)
@@ -207,15 +301,6 @@ def relaunch_elevated(
     ]
     # Collect secret env var names referenced by --remote-pass-env / --remote-key-env.
     # Never interpolate secret VALUES into pkexec/sudo argv (/proc/<pid>/cmdline, syslog).
-    secret_keys: list[str] = []
-    for idx, tok in enumerate(relaunch_args):
-        for flag in ("--remote-pass-env", "--remote-key-env"):
-            if tok == flag and idx + 1 < len(relaunch_args):
-                secret_keys.append(relaunch_args[idx + 1])
-            elif tok.startswith(f"{flag}="):
-                secret_keys.append(tok.split("=", 1)[1])
-
-    secret_keys = list(dict.fromkeys(k for k in secret_keys if k and os.environ.get(k)))
     env_pairs = ["PACKWRX_ELEVATED_ATTEMPT=1"]
     for key in dict.fromkeys(passthrough_keys):
         val = os.environ.get(key)
@@ -230,14 +315,7 @@ def relaunch_elevated(
         pk_cmd_args = list(relaunch_args)
         try:
             if secret_keys:
-                import json
-
-                fd, tmp_name = tempfile.mkstemp(prefix="packwrx-env-", suffix=".json")
-                os.close(fd)
-                env_file = Path(tmp_name)
-                os.chmod(env_file, 0o600)
-                payload = {k: os.environ[k] for k in secret_keys}
-                env_file.write_text(json.dumps(payload), encoding="utf-8")
+                env_file = _write_temp_env_file(secret_keys)
                 pk_cmd_args.extend(["--env-file", str(env_file)])
             if getattr(sys, "frozen", False):
                 pk_cmd = [sys.executable, *pk_cmd_args]

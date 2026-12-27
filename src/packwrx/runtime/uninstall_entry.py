@@ -9,7 +9,7 @@ from pathlib import Path
 
 from packwrx import __version__ as PACKWRX_VERSION
 from packwrx.engine.args import parse_runtime_args
-from packwrx.engine.elevation import is_elevated, relaunch_elevated
+from packwrx.engine.elevation import is_elevated, load_elevated_env_file, relaunch_elevated
 from packwrx.engine.online_updater import (
     apply_installed_app_update,
     check_installed_app_update,
@@ -49,22 +49,6 @@ def _usage_text(app_name: str | None = None, app_version: str | None = None) -> 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = argv if argv is not None else sys.argv[1:]
     args = parse_runtime_args(raw_argv)
-    if args.env_file:
-        env_p = Path(args.env_file)
-        try:
-            loaded = json.loads(env_p.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                for k, v in loaded.items():
-                    if isinstance(k, str) and isinstance(v, str):
-                        os.environ[k] = v
-        except Exception:
-            pass
-        finally:
-            try:
-                env_p.unlink(missing_ok=True)
-            except OSError:
-                pass
-        args.env_file = None
     _ensure_windows_console_for_terminal(
         raw_argv,
         force_console=bool(args.parse_errors or args.unknown_args),
@@ -77,6 +61,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: Unknown option(s): {' '.join(args.unknown_args)}", file=sys.stderr)
         print("Run with --help for supported options.", file=sys.stderr)
         return 2
+    load_elevated_env_file(args.env_file, args)
+    args.env_file = None
 
     # Locate install_dir from --dir or frozen executable path
     if args.install_dir:

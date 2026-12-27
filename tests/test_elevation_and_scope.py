@@ -284,3 +284,85 @@ def test_relaunch_elevated_preserves_env_on_linux_and_handles_uac_cancel(tmp_pat
             m.setattr(ctypes, "get_last_error", lambda: 1223)
             rc_uac = elev.relaunch_elevated(["--silent"], gui_mode=True)
             assert rc_uac == 1223
+
+
+def test_load_elevated_env_file_guards_and_allowlist(tmp_path: Path, monkeypatch) -> None:
+    import json
+    import tempfile
+    import packwrx.engine.elevation as elev
+
+    outside = tmp_path / "packwrx-env-outside.json"
+    outside.write_text(json.dumps({"ALLOWED_PW": "secret"}), encoding="utf-8")
+    args_elev = SimpleNamespace(elevated_relaunch=True, remote_pass_env="ALLOWED_PW", remote_key_env=None)
+    monkeypatch.delenv("ALLOWED_PW", raising=False)
+    monkeypatch.delenv("EVIL_VAR", raising=False)
+
+    # Outside tempdir: ignored and NOT unlinked
+    elev.load_elevated_env_file(str(outside), args_elev)
+    assert outside.is_file()
+    assert "ALLOWED_PW" not in os.environ
+
+    # Inside tempdir, valid prefix, NOT elevated_relaunch: ignored and NOT unlinked
+    fd, tmp_name = tempfile.mkstemp(prefix="packwrx-env-", suffix=".json")
+    os.close(fd)
+    inside = Path(tmp_name)
+    inside.write_text(json.dumps({"ALLOWED_PW": "s3cr3t", "EVIL_VAR": "boom"}), encoding="utf-8")
+    args_no_elev = SimpleNamespace(elevated_relaunch=False, remote_pass_env="ALLOWED_PW", remote_key_env=None)
+    elev.load_elevated_env_file(str(inside), args_no_elev)
+    assert inside.is_file()
+    assert "ALLOWED_PW" not in os.environ
+
+    # Inside tempdir + elevated_relaunch: loads ONLY allowlisted key and unlinks file
+    elev.load_elevated_env_file(str(inside), args_elev)
+    assert not inside.exists()
+    assert os.environ.get("ALLOWED_PW") == "s3cr3t"
+    assert "EVIL_VAR" not in os.environ
+
+
+def test_windows_script_uninstaller_uses_registry_key_instance_getvalue(tmp_path: Path) -> None:
+    from packwrx.engine.installer import InstallEngine
+    from packwrx.schema.manifest import PackWrxManifest
+
+    manifest = PackWrxManifest.model_validate(
+        {
+            "schema_version": 1,
+            "app": {"id": "com.example.ps", "name": "PsApp", "version": "1.0.0"},
+            "payload": {"source_dir": "./src", "main_executable": "app.exe", "linux_executable": "app"},
+            "uninstaller": {"mode": "script", "executable_name": "uninstall"},
+        }
+    )
+    inst_dir = tmp_path / "inst"
+    inst_dir.mkdir()
+    engine = InstallEngine(manifest, tmp_path / "bundle")
+    ps_path = engine._write_windows_script_uninstaller(inst_dir, "uninstall", manifest, scope="user")
+    content = ps_path.read_text(encoding="utf-8")
+    assert "OpenSubKey('Environment', $true)" in content
+    assert "$rkEnv.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)" in content
+    assert "[Microsoft.Win32.Registry]::GetValue(" not in content
+
+
+def test_step_sidebar_footer_button_handles_qt_clicked_bool(monkeypatch) -> None:
+    pytest.importorskip("PySide6")
+    from PySide6.QtGui import QDesktopServices
+    from PySide6.QtWidgets import QApplication, QPushButton
+    from packwrx.schema.manifest import PackWrxManifest
+    from packwrx.themes.presets import THEME_PRESETS
+    from packwrx.ui.widgets import StepSidebar
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+    opened: list[str] = []
+    monkeypatch.setattr(QDesktopServices, "openUrl", lambda url: (opened.append(url.toString()) or True))
+
+    manifest = PackWrxManifest.model_validate(
+        {
+            "schema_version": 1,
+            "app": {"id": "com.example.ui", "name": "UiApp", "version": "1.0.0", "publisher": "HoneaDevWrx", "publisher_url": "https://www.honeadevwrx.com"},
+            "payload": {"source_dir": "./src", "main_executable": "app.exe", "linux_executable": "app"},
+        }
+    )
+    sidebar = StepSidebar(manifest, THEME_PRESETS["honeadevwrx"], None, None, ["Welcome", "Finish"])
+    pub_btn = sidebar.findChild(QPushButton, "GhostLinkBtn")
+    assert pub_btn is not None
+    pub_btn.click()
+    assert opened == ["https://www.honeadevwrx.com"]
