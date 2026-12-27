@@ -167,12 +167,13 @@ def _resolve_windows_user_sid() -> str | None:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode == 0 and proc.stdout:
-            line = proc.stdout.strip().splitlines()[0]
-            parts = next(csv.reader([line]), [])
-            if len(parts) >= 2:
-                sid = parts[-1].strip()
-                if re.fullmatch(r"S-1-\d+(?:-\d+)+", sid):
-                    return sid
+            lines = proc.stdout.strip().splitlines()
+            if lines:
+                parts = next(csv.reader([lines[0]]), [])
+                if len(parts) >= 2:
+                    sid = parts[-1].strip()
+                    if re.fullmatch(r"S-1-\d+(?:-\d+)+", sid):
+                        return sid
     except OSError:
         pass
     return None
@@ -180,13 +181,29 @@ def _resolve_windows_user_sid() -> str | None:
 
 def _collect_secret_env_keys(args: list[str]) -> list[str]:
     last_by_flag: dict[str, str] = {}
-    for idx, tok in enumerate(args):
+    i = 0
+    while i < len(args):
+        tok = args[i]
         low = tok.lower()
+        matched_flag = False
         for flag in ("--remote-pass-env", "--remote-key-env"):
-            if low == flag and idx + 1 < len(args):
-                last_by_flag[flag] = args[idx + 1].strip().strip('"')
-            elif low.startswith(f"{flag}="):
+            if low == flag and i + 1 < len(args):
+                last_by_flag[flag] = args[i + 1].strip().strip('"')
+                i += 2
+                matched_flag = True
+                break
+            if low.startswith(f"{flag}="):
                 last_by_flag[flag] = tok.split("=", 1)[1].strip().strip('"')
+                i += 1
+                matched_flag = True
+                break
+        if matched_flag:
+            continue
+        # Skip value token of common two-arg flags so flag values cannot masquerade as secret-env flags.
+        if low in {"--remote-user", "--env-file", "--dir", "--scope", "--resume-state", "--components"} and i + 1 < len(args):
+            i += 2
+            continue
+        i += 1
     return list(
         dict.fromkeys(
             k for k in last_by_flag.values() if _is_safe_secret_env_name(k) and os.environ.get(k)
@@ -275,7 +292,7 @@ def load_elevated_env_file(env_file: str | None, args: Any) -> None:
         if os.getuid() == 0:
             for uid_env in ("PKEXEC_UID", "SUDO_UID"):
                 raw_uid = (os.environ.get(uid_env) or "").strip()
-                if raw_uid.isdigit():
+                if raw_uid.isascii() and raw_uid.isdigit():
                     allowed_uids.add(int(raw_uid))
         try:
             st = env_p.lstat()
