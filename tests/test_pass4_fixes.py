@@ -583,8 +583,15 @@ def test_windows_quiet_uninstall_cmd_includes_uninstall_flag(tmp_path: Path) -> 
 
     engine = InstallEngine(manifest=manifest, bundle_dir=tmp_path)
     ctx = SimpleNamespace(scope="user", create_desktop_shortcut=False, add_to_path=False)
+    # Swap only the installer module's `os` (like the start-menu test above); patching the global
+    # os.name would make pathlib try to build WindowsPath objects on Linux CI and crash.
     with (
-        patch("packwrx.engine.installer.os.name", "nt"),
+        patch("packwrx.engine.installer.os", _FakeOs("nt")),
+        patch.dict(
+            os.environ,
+            {"APPDATA": str(tmp_path / "appdata"), "USERPROFILE": str(tmp_path)},
+            clear=False,
+        ),
         patch("packwrx.engine.installer.create_windows_shortcut", return_value=tmp_path / "noop.lnk"),
         patch("packwrx.engine.installer.register_windows_uninstall", side_effect=_fake_register_windows_uninstall),
     ):
