@@ -14,7 +14,7 @@ from pathlib import Path
 
 import py7zr
 
-from packwrx.engine.security import safe_subpath
+from packwrx.engine.security import make_staging_dir, safe_subpath
 
 ProgressCallback = Callable[[int, int, str], None]
 
@@ -197,7 +197,7 @@ def extract_archive(
 
             if sub_prefix:
                 # Extract into isolated temp directory first so non-matching paths never leak into dest
-                tmp_extract = Path(tempfile.mkdtemp(dir=str(dest.parent), prefix=".packwrx-7z-"))
+                tmp_extract = make_staging_dir(dest.parent, prefix=".packwrx-7z-")
                 try:
                     szf.extractall(path=tmp_extract)
                     sub_root = safe_subpath(tmp_extract, sub_prefix.rstrip("/"))

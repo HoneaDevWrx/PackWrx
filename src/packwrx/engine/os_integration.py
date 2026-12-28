@@ -108,16 +108,42 @@ def _matching_processes(
             in_dir = False
             if resolved_install and pexe_raw:
                 try:
-                    in_dir = Path(pexe_raw).resolve().is_relative_to(resolved_install)
-                except OSError:
+                    pexe_path = Path(pexe_raw)
+                    is_abs = pexe_path.is_absolute() and (
+                        os.name != "nt" or bool(pexe_path.drive) or pexe_raw.startswith("\\\\")
+                    )
+                    if is_abs:
+                        in_dir = pexe_path.resolve().is_relative_to(resolved_install)
+                except (OSError, ValueError):
                     in_dir = False
             exe_name = Path(pexe_raw).name.lower() if pexe_raw else ""
             name_hit = pname in targets_lower or (exe_name in targets_lower if exe_name else False)
             if in_dir or name_hit:
                 matched.append(proc)
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             continue
     return matched
+
+
+def _safe_wait_procs(procs: list[psutil.Process], timeout: float) -> list[psutil.Process]:
+    """Wait for processes to exit without failing on AccessDenied/NoSuchProcess/ZombieProcess."""
+    if not procs:
+        return []
+    try:
+        _, alive = psutil.wait_procs(procs, timeout=timeout)
+        return list(alive)
+    except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
+        alive: list[psutil.Process] = []
+        deadline = time.monotonic() + max(0.0, timeout)
+        for proc in procs:
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=remaining)
+            except psutil.TimeoutExpired:
+                alive.append(proc)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+        return alive
 
 
 def is_any_process_running(
@@ -142,25 +168,33 @@ def close_running_processes(
     if not matched:
         return
 
+    waitable: list[psutil.Process] = []
     for proc in matched:
         try:
             if log_cb:
                 log_cb(f"Closing running process: {proc.name()} (PID {proc.pid})")
             proc.terminate()
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            waitable.append(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             pass
 
-    _, alive = psutil.wait_procs(matched, timeout=min(timeout_sec, 5.0))
+    if not waitable:
+        return
+
+    alive = _safe_wait_procs(waitable, timeout=min(timeout_sec, 5.0))
     if alive:
         time.sleep(0.3)
+        killable: list[psutil.Process] = []
         for proc in alive:
             try:
                 if log_cb:
                     log_cb(f"Force stopping process: {proc.name()} (PID {proc.pid})")
                 proc.kill()
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                killable.append(proc)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                 pass
-        psutil.wait_procs(alive, timeout=3.0)
+        if killable:
+            _safe_wait_procs(killable, timeout=3.0)
 
 
 def _broadcast_windows_env_change() -> None:
@@ -327,6 +361,7 @@ def register_windows_uninstall(
     display_icon: Path | None,
     estimated_kb: int,
     scope: str = "user",
+    modify_cmd: str | None = None,
 ) -> str:
     """Write HKCU or HKLM Add/Remove Programs uninstall metadata and return the full registry subkey."""
     subkey = f"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{manifest.app.id}"
@@ -352,7 +387,15 @@ def register_windows_uninstall(
         if display_icon and display_icon.exists():
             winreg.SetValueEx(key, "DisplayIcon", 0, winreg.REG_SZ, str(display_icon))
         winreg.SetValueEx(key, "EstimatedSize", 0, winreg.REG_DWORD, max(1, int(estimated_kb)))
-        winreg.SetValueEx(key, "NoModify", 0, winreg.REG_DWORD, 1)
+        if modify_cmd:
+            winreg.SetValueEx(key, "ModifyPath", 0, winreg.REG_SZ, modify_cmd)
+            winreg.SetValueEx(key, "NoModify", 0, winreg.REG_DWORD, 0)
+        else:
+            winreg.SetValueEx(key, "NoModify", 0, winreg.REG_DWORD, 1)
+            try:
+                winreg.DeleteValue(key, "ModifyPath")
+            except FileNotFoundError:
+                pass
         winreg.SetValueEx(key, "NoRepair", 0, winreg.REG_DWORD, 1)
 
     return f"{prefix}\\{subkey}"

@@ -34,6 +34,7 @@ class InstallReceipt:
     autoUpdateEnabled: bool = False
     onlineProvider: str = ""
     selectedComponents: list[str] = field(default_factory=list)
+    componentFiles: dict[str, list[str]] = field(default_factory=dict)
     packageVersions: dict[str, str] = field(default_factory=dict)
     installedAtUtc: str = ""
     files: list[str] = field(default_factory=list)

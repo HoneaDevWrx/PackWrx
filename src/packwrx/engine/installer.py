@@ -46,11 +46,13 @@ from packwrx.engine.remote import (
 from packwrx.engine.scheduler import register_update_scheduler, unregister_update_scheduler
 from packwrx.engine.security import (
     acquire_install_lock,
+    make_staging_dir,
     redact_secrets,
     safe_subpath,
     seal_secret_payload,
     unseal_bundle_credentials,
     validate_safe_install_dir,
+    windows_system32_exe,
 )
 from packwrx.schema.manifest import PackWrxManifest
 
@@ -101,6 +103,89 @@ def _build_windows_self_delete_ps(
         "if (-not (Test-Path -LiteralPath $exe)) { break } "
         "}"
         f"{dir_cleanup}"
+    )
+
+
+def _normalize_windows_install_acls(install_dir: Path, log_cb=None) -> None:
+    """Reset NTFS ACLs under install_dir so files inherit parent permissions (fixes CVE-2024-4030 DACLs)."""
+    if os.name != "nt" or sys.platform != "win32" or not install_dir.is_dir():
+        return
+    try:
+        icacls = windows_system32_exe("icacls.exe")
+        proc = subprocess.run(
+            [icacls, str(install_dir), "/reset", "/T", "/C", "/Q"],
+            capture_output=True,
+            text=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            check=False,
+        )
+        if proc is not None and proc.returncode != 0 and log_cb:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            log_cb(f"Warning: icacls ACL reset returned {proc.returncode}: {detail}")
+    except OSError as exc:
+        if log_cb:
+            log_cb(f"Warning: failed to normalize Windows ACLs: {exc}")
+
+
+def _cleanup_superseded_os_artifacts(
+    target_dir: Path,
+    old_receipt: InstallReceipt | None,
+    *,
+    shortcuts: list[str],
+    symlinks: list[str],
+    path_entries: list[str],
+    reg_key: str,
+    desktop_file: str,
+    icon_file: str,
+    update_task_name: str,
+    update_sched_files: list[str],
+    linux_profile_files: list[str],
+    fallback_app_id: str,
+    old_scope: str,
+    effective_scope: str,
+    platform_name: str,
+    auto_upd_active: bool,
+    log_cb=None,
+) -> None:
+    """Remove OS integration entries from old_receipt that are not present in the new installation state."""
+    if old_receipt is None:
+        return
+    new_shortcuts = {s.lower() for s in shortcuts}
+    new_symlinks = {s for s in symlinks}
+    new_paths = {p.lower() if platform_name == "windows" else p for p in path_entries}
+    new_sched_files = {f for f in update_sched_files}
+    new_profile_files = {f for f in linux_profile_files}
+    filtered = InstallReceipt(
+        **{
+            **old_receipt.__dict__,
+            "shortcuts": [s for s in old_receipt.shortcuts if s.lower() not in new_shortcuts],
+            "symlinks": [s for s in old_receipt.symlinks if s not in new_symlinks],
+            "pathEntries": [
+                p
+                for p in old_receipt.pathEntries
+                if (p.lower() if platform_name == "windows" else p) not in new_paths
+            ],
+            "uninstallRegistryKey": "" if old_receipt.uninstallRegistryKey == reg_key else old_receipt.uninstallRegistryKey,
+            "desktopFile": "" if old_receipt.desktopFile == desktop_file else old_receipt.desktopFile,
+            "iconFile": "" if old_receipt.iconFile == icon_file else old_receipt.iconFile,
+            "updateTaskName": "" if old_receipt.updateTaskName == update_task_name else old_receipt.updateTaskName,
+            "updateSchedulerFiles": [f for f in old_receipt.updateSchedulerFiles if f not in new_sched_files],
+            "linuxProfileFiles": [f for f in old_receipt.linuxProfileFiles if f not in new_profile_files],
+        }
+    )
+    _cleanup_receipt_artifacts(
+        target_dir,
+        filtered,
+        fallback_app_id=fallback_app_id,
+        scope=old_scope,
+        platform_name=platform_name,
+        log_cb=log_cb,
+        remove_os_integrations=True,
+        remove_files=False,
+        remove_linux_index=(old_scope != effective_scope),
+        remove_scheduler_fallback=False,
+        remove_user_profile_block=(old_scope == "user" and not (effective_scope == "user" and bool(path_entries))),
+        remove_user_cron=(old_scope == "user" and not (effective_scope == "user" and auto_upd_active)),
     )
 
 
@@ -759,11 +844,13 @@ class InstallEngine:
 
             # 3. Extract into isolated staging directory before touching install_dir
             install_dir.parent.mkdir(parents=True, exist_ok=True)
-            stage_dir = Path(
-                tempfile.mkdtemp(dir=str(install_dir.parent), prefix=f".packwrx-stage-{slugify(effective_manifest.app.name)}-")
+            stage_dir = make_staging_dir(
+                install_dir.parent,
+                prefix=f".packwrx-stage-{slugify(effective_manifest.app.name)}-",
             )
-            rollback_root = Path(
-                tempfile.mkdtemp(dir=str(install_dir.parent), prefix=f".packwrx-bak-{slugify(effective_manifest.app.name)}-")
+            rollback_root = make_staging_dir(
+                install_dir.parent,
+                prefix=f".packwrx-bak-{slugify(effective_manifest.app.name)}-",
             )
 
             ctx.set_progress(32, "Extracting application files into staging area...")
@@ -773,25 +860,31 @@ class InstallEngine:
                 ctx.set_progress(pct, f"Extracting {current_file}")
 
             machine_scope = effective_scope == "machine"
-            staged_files = extract_archive(
+            base_staged_files = extract_archive(
                 payload_archive,
                 stage_dir,
                 progress_cb=on_extract_progress,
                 machine_scope=machine_scope,
             )
+            base_staged_set = set(base_staged_files)
+            staged_files = list(base_staged_files)
+            component_files: dict[str, list[str]] = {}
 
             for comp in effective_manifest.packages:
                 if comp.id in comp_archives:
                     comp_arch, comp_subpath, _ = comp_archives[comp.id]
                     ctx.log(f"Staging component: {comp.name}")
-                    staged_files.extend(
-                        extract_archive(
-                            comp_arch,
-                            stage_dir,
-                            subpath=comp_subpath,
-                            machine_scope=machine_scope,
-                        )
+                    c_files = extract_archive(
+                        comp_arch,
+                        stage_dir,
+                        subpath=comp_subpath,
+                        machine_scope=machine_scope,
                     )
+                    exclusive_c_files = (
+                        sorted(set(c_files)) if comp.required else sorted(set(c_files) - base_staged_set)
+                    )
+                    component_files[comp.id] = exclusive_c_files
+                    staged_files.extend(c_files)
 
             # 4. Close running processes across target and existing installations
             ctx.log(
@@ -923,6 +1016,7 @@ class InstallEngine:
                 autoUpdateEnabled=auto_upd_active,
                 onlineProvider=effective_manifest.online.provider if effective_manifest.online.enabled else "",
                 selectedComponents=selected_comp_ids,
+                componentFiles=component_files,
                 packageVersions=pkg_versions,
                 files=sorted(set(extracted_into_target)),
                 shortcuts=shortcuts,
@@ -940,48 +1034,32 @@ class InstallEngine:
 
             ctx.set_progress(97, "Running post-install hooks...")
             self.hooks.after_install(ctx)
+            if ctx.platform == "windows":
+                _normalize_windows_install_acls(install_dir, log_cb=ctx.log)
 
             # Defer superseded OS integration cleanup until after the new receipt AND post-install hooks succeed.
-            new_shortcuts = {s.lower() for s in shortcuts}
-            new_symlinks = {s for s in symlinks}
-            new_paths = {p.lower() if ctx.platform == "windows" else p for p in path_entries}
-            new_sched_files = {f for f in update_sched_files}
-            new_profile_files = {f for f in linux_profile_files}
             for ex, _bdir in backups:
                 if not ex.receipt:
                     continue
                 old_scope = ex.scope if ex.scope in ("user", "machine") else ctx.scope
-                old_rc = ex.receipt
-                filtered = InstallReceipt(
-                    **{
-                        **old_rc.__dict__,
-                        "shortcuts": [s for s in old_rc.shortcuts if s.lower() not in new_shortcuts],
-                        "symlinks": [s for s in old_rc.symlinks if s not in new_symlinks],
-                        "pathEntries": [
-                            p for p in old_rc.pathEntries
-                            if (p.lower() if ctx.platform == "windows" else p) not in new_paths
-                        ],
-                        "uninstallRegistryKey": "" if old_rc.uninstallRegistryKey == reg_key else old_rc.uninstallRegistryKey,
-                        "desktopFile": "" if old_rc.desktopFile == desktop_file else old_rc.desktopFile,
-                        "iconFile": "" if old_rc.iconFile == icon_file else old_rc.iconFile,
-                        "updateTaskName": "" if old_rc.updateTaskName == update_task_name else old_rc.updateTaskName,
-                        "updateSchedulerFiles": [f for f in old_rc.updateSchedulerFiles if f not in new_sched_files],
-                        "linuxProfileFiles": [f for f in old_rc.linuxProfileFiles if f not in new_profile_files],
-                    }
-                )
-                _cleanup_receipt_artifacts(
+                _cleanup_superseded_os_artifacts(
                     ex.install_dir,
-                    filtered,
+                    ex.receipt,
+                    shortcuts=shortcuts,
+                    symlinks=symlinks,
+                    path_entries=path_entries,
+                    reg_key=reg_key,
+                    desktop_file=desktop_file,
+                    icon_file=icon_file,
+                    update_task_name=update_task_name,
+                    update_sched_files=update_sched_files,
+                    linux_profile_files=linux_profile_files,
                     fallback_app_id=self.manifest.app.id,
-                    scope=old_scope,
+                    old_scope=old_scope,
+                    effective_scope=effective_scope,
                     platform_name=ctx.platform,
+                    auto_upd_active=auto_upd_active,
                     log_cb=ctx.log,
-                    remove_os_integrations=True,
-                    remove_files=False,
-                    remove_linux_index=(old_scope != effective_scope),
-                    remove_scheduler_fallback=False,
-                    remove_user_profile_block=(old_scope == "user" and not (effective_scope == "user" and bool(path_entries))),
-                    remove_user_cron=(old_scope == "user" and not (effective_scope == "user" and auto_upd_active)),
                 )
 
             ctx.set_progress(100, "Installation complete.")
@@ -1424,6 +1502,17 @@ class InstallEngine:
                 )
                 shortcuts.append(str(upd_lnk))
 
+            if manifest.packages and uninstaller_path and uninstaller_path.suffix.lower() == ".exe":
+                mlnk = create_windows_shortcut(
+                    folder / f"{manifest.app.name} Maintenance.lnk",
+                    uninstaller_path,
+                    install_dir,
+                    description=f"Modify, update, or uninstall {manifest.app.effective_display_name}",
+                    icon_path=icon_for_shortcut,
+                    arguments=f'--maintenance --dir "{install_dir}"',
+                )
+                shortcuts.append(str(mlnk))
+
             if uninstaller_path and uninstaller_path.suffix.lower() == ".exe":
                 ulnk = create_windows_shortcut(
                     folder / f"Uninstall {manifest.app.name}.lnk",
@@ -1431,6 +1520,7 @@ class InstallEngine:
                     install_dir,
                     description=f"Uninstall {manifest.app.effective_display_name}",
                     icon_path=icon_for_shortcut,
+                    arguments=f'--uninstall --dir "{install_dir}"',
                 )
                 shortcuts.append(str(ulnk))
 
@@ -1465,12 +1555,15 @@ class InstallEngine:
         if uninstaller_path and uninstaller_path.suffix.lower() == ".exe":
             uninst_cmd = f'"{uninstaller_path}"'
             quiet_cmd = f'"{uninstaller_path}" --uninstall --silent'
+            modify_cmd: str | None = f'"{uninstaller_path}" --maintenance --dir "{install_dir}"'
         elif uninstaller_path and uninstaller_path.suffix.lower() == ".ps1":
             uninst_cmd = f'powershell.exe -ExecutionPolicy Bypass -File "{uninstaller_path}"'
             quiet_cmd = uninst_cmd
+            modify_cmd = None
         else:
             uninst_cmd = f'cmd.exe /c rmdir /s /q "{install_dir}"'
             quiet_cmd = uninst_cmd
+            modify_cmd = None
 
         reg_key = register_windows_uninstall(
             manifest=manifest,
@@ -1480,8 +1573,66 @@ class InstallEngine:
             display_icon=icon_for_shortcut,
             estimated_kb=est_kb,
             scope=scope,
+            modify_cmd=modify_cmd,
         )
         return shortcuts, path_entries, reg_key
+
+    def refresh_os_integration(
+        self,
+        effective_manifest: PackWrxManifest,
+        install_dir: Path,
+        old_receipt: InstallReceipt | None,
+        installed_files: list[str],
+        ctx: InstallContext,
+    ) -> tuple[list[str], list[str], list[str], str, str, str, list[str]]:
+        """Re-apply shortcuts, symlinks, PATH entries, and uninstall metadata for an existing install."""
+        main_rel = effective_manifest.payload.executable_for_platform(ctx.platform)
+        main_exe = install_dir / main_rel
+        uninstaller_path = (
+            Path(old_receipt.uninstallerPath)
+            if old_receipt and old_receipt.uninstallerPath and Path(old_receipt.uninstallerPath).is_file()
+            else None
+        )
+        updater_path = (
+            Path(old_receipt.updaterPath)
+            if old_receipt and old_receipt.updaterPath and Path(old_receipt.updaterPath).is_file()
+            else None
+        )
+        bundled_icon = self._resolve_bundled_asset(effective_manifest.branding.icon)
+
+        shortcuts: list[str] = []
+        symlinks: list[str] = []
+        path_entries: list[str] = []
+        reg_key = ""
+        desktop_file = ""
+        icon_file = ""
+        linux_profile_files: list[str] = []
+
+        if ctx.platform == "windows":
+            shortcuts, path_entries, reg_key = self._configure_windows(
+                manifest=effective_manifest,
+                install_dir=install_dir,
+                main_exe=main_exe,
+                uninstaller_path=uninstaller_path,
+                updater_path=updater_path,
+                bundled_icon=bundled_icon,
+                installed_files=installed_files,
+                ctx=ctx,
+            )
+        else:
+            symlinks, path_entries, desktop_file, icon_file = install_linux_desktop_integration(
+                manifest=effective_manifest,
+                install_dir=install_dir,
+                icon_source=bundled_icon,
+                add_to_path=ctx.add_to_path,
+                log_cb=ctx.log,
+                scope=ctx.scope,
+            )
+            linux_profile_files = [
+                pe for pe in path_entries if pe.endswith(".sh") and "profile.d" in pe
+            ]
+
+        return shortcuts, symlinks, path_entries, reg_key, desktop_file, icon_file, linux_profile_files
 
     def launch_installed_app(self, main_exe: Path, args: list[str], ctx: InstallContext) -> None:
         ctx.log(f"Launching {main_exe}...")
@@ -1533,6 +1684,14 @@ class UninstallEngine:
         scope: str,
     ) -> None:
         ctx.log(f"Uninstalling {self.manifest.app.effective_display_name}...")
+        if os.name == "nt" and self.install_dir.is_dir():
+            try:
+                cwd = Path.cwd().resolve()
+                resolved_inst = self.install_dir.resolve()
+                if cwd == resolved_inst or resolved_inst in cwd.parents:
+                    os.chdir(resolved_inst.parent)
+            except OSError:
+                pass
         ctx.set_progress(10, "Stopping running application processes...")
         close_running_processes(
             self.manifest.payload.close_processes,

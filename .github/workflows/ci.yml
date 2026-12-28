@@ -7,12 +7,18 @@ on:
       - 'docs/**'
       - '*.md'
       - 'LICENSE'
+      - 'installer/**'
+      - 'scripts/**'
+      - '.github/workflows/release.yml'
   pull_request:
     branches: [ main ]
     paths-ignore:
       - 'docs/**'
       - '*.md'
       - 'LICENSE'
+      - 'installer/**'
+      - 'scripts/**'
+      - '.github/workflows/release.yml'
   workflow_dispatch:
     inputs:
       build_self_installers:
@@ -31,6 +37,7 @@ concurrency:
 jobs:
   test-and-bundle:
     name: Test & Build Sample Installer (${{ matrix.os }})
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -42,6 +49,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: 'pyproject.toml'
 
       - name: Install Linux Qt runtime dependencies
         if: runner.os == 'Linux'
@@ -50,9 +59,7 @@ jobs:
           sudo apt-get install -y libxcb-cursor0 libxkbcommon0 libegl1 libgl1 xvfb
 
       - name: Install PackWrx with dev dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[dev]"
+        run: python -m pip install -e ".[dev]"
 
       - name: Run pytest suite
         env:
@@ -61,13 +68,13 @@ jobs:
 
       - name: Build & verify sample installer (Windows)
         shell: pwsh
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
         run: |
           packwrx build examples/sample-app/packwrx.json --output-dir artifacts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Test sample silent install & uninstall (Windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
         shell: pwsh
         run: |
           $exe = Get-ChildItem artifacts/SampleApp-Setup-*.exe | Select-Object -First 1 -ExpandProperty FullName

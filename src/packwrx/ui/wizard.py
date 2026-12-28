@@ -30,7 +30,7 @@ from packwrx.engine.installer import InstallEngine, UninstallEngine
 from packwrx.engine.os_integration import default_install_dir
 from packwrx.engine.receipt import InstallReceipt
 from packwrx.engine.remote import RuntimeCredentials
-from packwrx.engine.security import redact_secrets, resolve_bundle_file
+from packwrx.engine.security import make_staging_dir, redact_secrets, resolve_bundle_file
 from packwrx.schema.manifest import PackWrxManifest
 from packwrx.themes.presets import ResolvedTheme, resolve_theme
 from packwrx.themes.stylesheet import build_stylesheet
@@ -498,7 +498,7 @@ class InstallerWizard(QWidget):
             import tempfile
 
             online_cfg = self.engine.manifest.online
-            launch_dir = Path(tempfile.mkdtemp(prefix="packwrx-launch-"))
+            launch_dir = make_staging_dir(Path(tempfile.gettempdir()), prefix="packwrx-launch-")
             if os.name != "nt":
                 os.chmod(launch_dir, 0o755)
             launch_result_path = launch_dir / "launch.json"
@@ -528,17 +528,28 @@ class InstallerWizard(QWidget):
                 shutil.rmtree(launch_dir, ignore_errors=True)
                 QMessageBox.critical(self, "Administrator Privileges Required", str(exc))
                 return False
+
+            def _restore_window() -> None:
+                self.show()
+                self.raise_()
+                self.activateWindow()
+                QApplication.processEvents()
+
+            self.hide()
+            QApplication.processEvents()
             try:
                 rc = relaunch_elevated(["--resume-state", str(handoff_file)], gui_mode=True)
             except Exception as exc:
                 handoff_file.unlink(missing_ok=True)
                 shutil.rmtree(launch_dir, ignore_errors=True)
+                _restore_window()
                 QMessageBox.critical(self, "Administrator Privileges Required", str(exc))
                 return False
 
             if rc in cancel_codes:
                 handoff_file.unlink(missing_ok=True)
                 shutil.rmtree(launch_dir, ignore_errors=True)
+                _restore_window()
                 return False
             if rc == 0:
                 if launch_result_path.is_file():
@@ -560,6 +571,7 @@ class InstallerWizard(QWidget):
                 return False
             handoff_file.unlink(missing_ok=True)
             shutil.rmtree(launch_dir, ignore_errors=True)
+            _restore_window()
             QMessageBox.critical(self, "Elevated Setup Failed", f"Elevated installer exited with code {rc}.")
             return False
 
@@ -673,7 +685,13 @@ class InstallerWizard(QWidget):
 class UninstallerWizard(QWidget):
     """Frameless modern GUI uninstaller wizard."""
 
-    def __init__(self, manifest: PackWrxManifest, bundle_dir: Path, install_dir: Path) -> None:
+    def __init__(
+        self,
+        manifest: PackWrxManifest,
+        bundle_dir: Path,
+        install_dir: Path,
+        auto_start: bool = False,
+    ) -> None:
         super().__init__()
         self.manifest = manifest
         self.bundle_dir = bundle_dir
@@ -692,6 +710,8 @@ class UninstallerWizard(QWidget):
 
         self._build_ui()
         self.setStyleSheet(build_stylesheet(self.theme))
+        if auto_start:
+            QTimer.singleShot(0, self._on_action)
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -844,9 +864,14 @@ def run_gui_installer(
     return app.exec()
 
 
-def run_gui_uninstaller(manifest: PackWrxManifest, bundle_dir: Path, install_dir: Path) -> int:
+def run_gui_uninstaller(
+    manifest: PackWrxManifest,
+    bundle_dir: Path,
+    install_dir: Path,
+    auto_start: bool = False,
+) -> int:
     """Launch the modern PySide6 uninstaller wizard."""
     app = QApplication.instance() or QApplication(sys.argv[:1])
-    wizard = UninstallerWizard(manifest, bundle_dir, install_dir)
+    wizard = UninstallerWizard(manifest, bundle_dir, install_dir, auto_start=auto_start)
     wizard.show()
     return app.exec()

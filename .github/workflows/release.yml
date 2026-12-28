@@ -24,6 +24,7 @@ jobs:
   prepare:
     name: Resolve Release Version
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
@@ -64,6 +65,7 @@ jobs:
     name: Build PackWrx Windows Installers (Online + Offline)
     needs: prepare
     runs-on: windows-latest
+    timeout-minutes: 30
     permissions:
       id-token: write
       contents: read
@@ -73,12 +75,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: 'pyproject.toml'
 
       - name: Install PackWrx & run pytest suite
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
           pytest -v
 
@@ -165,12 +168,15 @@ jobs:
     name: Build PackWrx Linux Installers (Online + Offline)
     needs: prepare
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: 'pyproject.toml'
 
       - name: Install Linux Qt runtime dependencies
         run: |
@@ -181,7 +187,6 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
           pytest -v
 
@@ -217,6 +222,7 @@ jobs:
     name: Publish Public GitHub Release (Notes Only)
     needs: [ prepare, release-windows, release-linux ]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
@@ -261,6 +267,7 @@ jobs:
       group: blob-publish-packwrx
       cancel-in-progress: false
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       id-token: write
       contents: read
@@ -434,6 +441,7 @@ jobs:
     needs: [ release-windows, release-linux, publish-release, publish-blob-release ]
     if: ${{ always() }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       actions: write
     steps:

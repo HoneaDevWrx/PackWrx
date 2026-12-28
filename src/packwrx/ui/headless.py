@@ -93,7 +93,11 @@ def _resolve_headless_credentials(
     return None
 
 
-def print_component_catalog(manifest: PackWrxManifest, out: TextIO | None = None) -> None:
+def print_component_catalog(
+    manifest: PackWrxManifest,
+    out: TextIO | None = None,
+    installed_ids: set[str] | None = None,
+) -> None:
     """Print the product overview and installable component catalog for terminal users."""
     stream = out or sys.stdout
     print(f"{manifest.app.effective_display_name} v{manifest.app.version} — Components", file=stream)
@@ -105,6 +109,8 @@ def print_component_catalog(manifest: PackWrxManifest, out: TextIO | None = None
     print("", file=stream)
     for idx, comp in enumerate(manifest.packages, start=1):
         status = "required" if comp.required else ("default" if comp.default_selected else "optional")
+        if installed_ids is not None and comp.id in installed_ids:
+            status = f"{status}, installed"
         size_part = f" ~{comp.size_mb:.0f} MB" if comp.size_mb else ""
         print(f"  [{idx}] {comp.id:<20} [{status}{size_part}]  {comp.name}", file=stream)
         if comp.description:
@@ -190,6 +196,7 @@ def resolve_selected_components(
     selected_override: set[str] | None = None,
     input_fn: Callable[[str], str] | None = None,
     out: TextIO | None = None,
+    initial_selected: set[str] | None = None,
 ) -> set[str]:
     """Resolve final selected component IDs with validation, tokens, and interactive toggling."""
     stream = out or sys.stdout
@@ -227,7 +234,7 @@ def resolve_selected_components(
                 f"Valid IDs: {', '.join(c.id for c in manifest.packages)}"
             )
     else:
-        selected = set(default_ids)
+        selected = (req_ids | set(initial_selected)) if initial_selected is not None else set(default_ids)
         if interactive and any(not c.required for c in manifest.packages) and skipped is None:
             print("\nComponent Selection:", file=stream)
             while True:
@@ -517,3 +524,182 @@ def run_headless_uninstaller(
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
+
+
+def run_headless_maintenance(
+    manifest: PackWrxManifest,
+    bundle_dir: Path,
+    install_dir: Path,
+    input_fn: Callable[[str], str] | None = None,
+    out: TextIO | None = None,
+) -> int:
+    """Interactive terminal maintenance menu for updates, component changes, and uninstall."""
+    from packwrx.engine.elevation import is_dir_writable_by_current_user
+    from packwrx.engine.maintenance import (
+        apply_component_changes,
+        get_installed_components,
+        plan_component_changes,
+    )
+    from packwrx.engine.online_updater import apply_installed_app_update, check_installed_app_update
+    from packwrx.engine.receipt import InstallReceipt
+
+    stream = out or sys.stdout
+    read_input = input_fn if input_fn is not None else input
+
+    while True:
+        receipt = InstallReceipt.load(install_dir)
+        scope = receipt.scope if receipt else manifest.install.scope
+        version = receipt.version if receipt and receipt.version else manifest.app.version
+        needs_elev = (scope == "machine" or not is_dir_writable_by_current_user(install_dir)) and not is_elevated()
+        has_optional = any(not c.required for c in manifest.packages)
+
+        print(f"\n{manifest.app.effective_display_name} Maintenance Tool", file=stream)
+        print(f"  Installed version : v{version}", file=stream)
+        print(f"  Install scope     : {'All Users (machine)' if scope == 'machine' else 'Current User'}", file=stream)
+        print(f"  Install directory : {install_dir}", file=stream)
+        if manifest.packages:
+            states = get_installed_components(manifest, receipt)
+            installed_names = [s.id for s in states if s.installed]
+            print(f"  Components        : {', '.join(installed_names) or '(none)'}", file=stream)
+
+        options: list[tuple[str, str]] = []
+        if manifest.online.enabled:
+            options.append(("update", "Check for and install updates"))
+        if has_optional:
+            options.append(("components", "Add or remove components"))
+        options.append(("uninstall", f"Uninstall {manifest.app.effective_display_name}"))
+        options.append(("exit", "Exit"))
+
+        print("", file=stream)
+        for idx, (_key, label) in enumerate(options, start=1):
+            print(f"  [{idx}] {label}", file=stream)
+
+        try:
+            raw = read_input("Select action> ").strip().lower()
+        except EOFError:
+            return 0
+        if raw in ("", "q", "quit", "exit"):
+            return 0
+
+        chosen_key: str | None = None
+        if raw.isdigit():
+            num = int(raw)
+            if 1 <= num <= len(options):
+                chosen_key = options[num - 1][0]
+        if chosen_key is None or chosen_key == "exit":
+            if chosen_key == "exit":
+                return 0
+            print(f"  Unrecognized choice: {raw}", file=stream)
+            continue
+
+        if chosen_key == "update":
+            status = check_installed_app_update(install_dir, ignore_skipped=True)
+            print(f"  {status.message}", file=stream)
+            if status.status == "update_available":
+                try:
+                    confirm = read_input(f"  Install update v{status.latest_version}? [y/N]: ").strip().lower()
+                except EOFError:
+                    return 0
+                if confirm in ("y", "yes"):
+                    if needs_elev:
+                        try:
+                            rc = relaunch_elevated(
+                                ["--apply-update", "--silent", "--dir", str(install_dir)],
+                                gui_mode=False,
+                                silent=True,
+                                entry_module="packwrx.runtime.uninstall_entry",
+                            )
+                        except Exception as exc:
+                            print(f"ERROR: {exc}", file=sys.stderr)
+                            return 1
+                        if rc != 0:
+                            print(f"ERROR: Update failed (exit code {rc}).", file=sys.stderr)
+                            return rc
+                        print("  Update completed successfully.", file=stream)
+                    else:
+                        ok, msg = apply_installed_app_update(
+                            install_dir,
+                            status=status,
+                            log_cb=lambda m: print(f"[PackWrx] {m}", file=stream, flush=True),
+                        )
+                        print(f"  {msg}", file=stream)
+                        if not ok:
+                            return 1
+            continue
+
+        if chosen_key == "components":
+            installed_ids = {s.id for s in get_installed_components(manifest, receipt) if s.installed}
+            try:
+                target_ids = resolve_selected_components(
+                    manifest,
+                    requested=None,
+                    skipped=None,
+                    interactive=True,
+                    initial_selected=installed_ids,
+                    input_fn=read_input,
+                    out=stream,
+                )
+            except KeyboardInterrupt:
+                print("  Component modification cancelled.", file=stream)
+                continue
+            plan = plan_component_changes(manifest, receipt, target_ids)
+            if not plan.has_changes:
+                print("  No component changes selected.", file=stream)
+                continue
+            if plan.to_add:
+                print(f"  Will install: {', '.join(plan.to_add)}", file=stream)
+            if plan.to_remove:
+                print(f"  Will remove : {', '.join(plan.to_remove)}", file=stream)
+            try:
+                confirm = read_input("  Apply these changes? [y/N]: ").strip().lower()
+            except EOFError:
+                return 0
+            if confirm not in ("y", "yes"):
+                print("  Cancelled.", file=stream)
+                continue
+            if needs_elev:
+                comp_arg = ",".join(sorted(plan.target_ids)) or "none"
+                try:
+                    rc = relaunch_elevated(
+                        ["--modify-components", "--silent", "--dir", str(install_dir), "--components", comp_arg],
+                        gui_mode=False,
+                        silent=True,
+                        entry_module="packwrx.runtime.uninstall_entry",
+                    )
+                except Exception as exc:
+                    print(f"ERROR: {exc}", file=sys.stderr)
+                    return 1
+                if rc != 0:
+                    print(f"ERROR: Component modification failed (exit code {rc}).", file=sys.stderr)
+                    return rc
+                print("  Components updated successfully.", file=stream)
+            else:
+                ok, msg = apply_component_changes(
+                    install_dir,
+                    plan.target_ids,
+                    log_cb=lambda m: print(f"[PackWrx] {m}", file=stream, flush=True),
+                )
+                print(f"  {msg}", file=stream)
+                if not ok:
+                    return 1
+            continue
+
+        if chosen_key == "uninstall":
+            try:
+                confirm = read_input(f"  Uninstall {manifest.app.effective_display_name}? [y/N]: ").strip().lower()
+            except EOFError:
+                return 0
+            if confirm not in ("y", "yes"):
+                continue
+            if needs_elev:
+                try:
+                    return relaunch_elevated(
+                        ["--uninstall", "--silent", "--dir", str(install_dir)],
+                        gui_mode=False,
+                        silent=True,
+                        entry_module="packwrx.runtime.uninstall_entry",
+                    )
+                except Exception as exc:
+                    print(f"ERROR: {exc}", file=sys.stderr)
+                    return 1
+            return run_headless_uninstaller(manifest, bundle_dir, install_dir, silent=False)

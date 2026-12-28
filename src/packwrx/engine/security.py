@@ -11,7 +11,9 @@ import ntpath
 import os
 import re
 import secrets
+import shutil
 import sys
+import tempfile
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -49,6 +51,38 @@ _SENSITIVE_QUERY_PARAMS = (
 )
 
 _BUNDLE_OBFUSCATION_PEPPER = b"PackWrx-Bundle-Seal-v1::HoneaDevWrx"
+
+
+def windows_system32_exe(name: str) -> str:
+    """Resolve a Windows System32 executable path safely, falling back to PATH."""
+    sys_root = Path(os.environ.get("SystemRoot") or r"C:\Windows")
+    candidate = sys_root / "System32" / name
+    if candidate.is_file():
+        return str(candidate)
+    return shutil.which(name) or name
+
+
+def make_staging_dir(parent: str | Path, prefix: str = ".packwrx-tmp-") -> Path:
+    """Create a unique staging directory that inherits parent NTFS ACLs on Windows.
+
+    On Python 3.11.10+/3.12.4+/3.13+/3.14+, tempfile.mkdtemp() passes mode 0o700,
+    which creates a protected DACL without BUILTIN\\Users:(RX) on Windows (CVE-2024-4030).
+    Same-volume moves into C:\\Program Files preserve that restrictive DACL and prevent
+    non-elevated users from launching installed apps. os.mkdir() without a mode uses
+    the default NULL security descriptor so child objects inherit the parent ACL cleanly.
+    """
+    parent_path = Path(parent)
+    parent_path.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        for _ in range(64):
+            cand = parent_path / f"{prefix}{secrets.token_hex(6)}"
+            try:
+                os.mkdir(cand)
+                return cand
+            except FileExistsError:
+                continue
+        raise RuntimeError(f"Could not create unique staging directory under {parent_path}")
+    return Path(tempfile.mkdtemp(dir=str(parent_path), prefix=prefix))
 
 
 def is_safe_web_url(url: str | None) -> bool:

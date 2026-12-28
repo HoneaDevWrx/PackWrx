@@ -24,6 +24,9 @@ class RuntimeArgs:
     skip_components: list[str] | None = None
     list_components: bool = False
     uninstall: bool = False
+    maintenance: bool = False
+    modify_components: bool = False
+    confirm_uninstall: bool = False
     headless: bool = False
     capture_screenshots: str | None = None
     show_version: bool = False
@@ -77,6 +80,12 @@ def parse_runtime_args(argv: list[str]) -> RuntimeArgs:
             parsed.no_launch = True
         elif low in ("--uninstall", "/uninstall"):
             parsed.uninstall = True
+        elif low in ("--maintenance", "--modify", "/modify"):
+            parsed.maintenance = True
+        elif low in ("--modify-components",):
+            parsed.modify_components = True
+        elif low in ("--confirm-uninstall",):
+            parsed.confirm_uninstall = True
         elif low in ("--headless", "--tui"):
             parsed.headless = True
         elif low in ("--add-to-path",):

@@ -9,7 +9,17 @@ from pathlib import Path
 
 from packwrx import __version__ as PACKWRX_VERSION
 from packwrx.engine.args import parse_runtime_args
-from packwrx.engine.elevation import is_elevated, load_elevated_env_file, relaunch_elevated
+from packwrx.engine.elevation import (
+    is_dir_writable_by_current_user,
+    is_elevated,
+    load_elevated_env_file,
+    relaunch_elevated,
+)
+from packwrx.engine.maintenance import (
+    apply_component_changes,
+    get_installed_components,
+    plan_component_changes,
+)
 from packwrx.engine.online_updater import (
     apply_installed_app_update,
     check_installed_app_update,
@@ -18,7 +28,13 @@ from packwrx.engine.online_updater import (
 from packwrx.engine.receipt import InstallReceipt
 from packwrx.runtime.entry import _ensure_windows_console_for_terminal
 from packwrx.schema.manifest import PackWrxManifest
-from packwrx.ui.headless import has_gui_display, run_headless_uninstaller
+from packwrx.ui.headless import (
+    has_gui_display,
+    print_component_catalog,
+    resolve_selected_components,
+    run_headless_maintenance,
+    run_headless_uninstaller,
+)
 
 
 def _usage_text(app_name: str | None = None, app_version: str | None = None) -> str:
@@ -30,19 +46,25 @@ def _usage_text(app_name: str | None = None, app_version: str | None = None) -> 
     return (
         f"{header}\n"
         "Options:\n"
-        "  --check-updates   Check for available application updates\n"
-        "  --apply-update    Download and apply the latest available update\n"
-        "  --update-ui       Open the interactive update dialog (when GUI is available)\n"
-        "  --status          Print install receipt and updater state as JSON\n"
-        "  --json            Emit JSON output for --check-updates\n"
-        "  --scheduled       Run in scheduled-task mode\n"
-        "  --notify          Show update notification dialog if an update is available\n"
-        "  --uninstall       Uninstall the application from --dir (or current folder)\n"
-        "  --silent          Run unattended without interactive prompts\n"
-        "  --headless        Run in headless terminal mode\n"
-        "  --dir <path>      Override target installation directory\n"
-        "  -v, --version     Print version information and exit\n"
-        "  -h, --help        Show this help message and exit\n"
+        "  --maintenance         Open the interactive Maintenance Tool (GUI or terminal)\n"
+        "  --modify              Alias for --maintenance\n"
+        "  --modify-components   Add or remove installed components\n"
+        "  --components <ids>    Comma-separated component IDs or tokens (all, default, minimal, none)\n"
+        "  --skip-components <ids> Comma-separated optional component IDs to remove\n"
+        "  --list-components     List available components and installed status\n"
+        "  --check-updates       Check for available application updates\n"
+        "  --apply-update        Download and apply the latest available update\n"
+        "  --update-ui           Open the interactive update dialog (when GUI is available)\n"
+        "  --status              Print install receipt and updater state as JSON\n"
+        "  --json                Emit JSON output for --check-updates\n"
+        "  --scheduled           Run in scheduled-task mode\n"
+        "  --notify              Show update notification dialog if an update is available\n"
+        "  --uninstall           Uninstall the application from --dir (or current folder)\n"
+        "  --silent              Run unattended without interactive prompts\n"
+        "  --headless            Run in headless terminal mode\n"
+        "  --dir <path>          Override target installation directory\n"
+        "  -v, --version         Print version information and exit\n"
+        "  -h, --help            Show this help message and exit\n"
     )
 
 
@@ -107,6 +129,11 @@ def main(argv: list[str] | None = None) -> int:
             "updaterState": load_updater_state(install_dir),
         }
         print(json.dumps(payload, indent=2))
+        return 0
+
+    if args.list_components:
+        installed_ids = {s.id for s in get_installed_components(manifest, receipt) if s.installed}
+        print_component_catalog(manifest, installed_ids=installed_ids)
         return 0
 
     if args.update_ui:
@@ -188,7 +215,62 @@ def main(argv: list[str] | None = None) -> int:
             print(msg, file=stream)
         return 0 if ok else 1
 
-    # Default action: Uninstall — NEVER wipe silently without explicit --uninstall in CLI/headless/no-GUI mode.
+    if args.modify_components:
+        if not manifest.packages:
+            print("ERROR: This application does not define modular components.", file=sys.stderr)
+            return 1
+        installed_ids = {s.id for s in get_installed_components(manifest, receipt) if s.installed}
+        interactive_select = not (
+            args.silent or args.components is not None or args.skip_components is not None
+        )
+        try:
+            target_ids = resolve_selected_components(
+                manifest,
+                args.components,
+                args.skip_components,
+                interactive=interactive_select,
+                initial_selected=installed_ids,
+            )
+            plan = plan_component_changes(manifest, receipt, target_ids)
+        except KeyboardInterrupt:
+            print("Cancelled.", file=sys.stderr)
+            return 1
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+
+        if not plan.has_changes:
+            if not args.silent:
+                print("No component changes requested.")
+            return 0
+
+        if (scope == "machine" or not is_dir_writable_by_current_user(install_dir)) and not is_elevated():
+            comp_arg = ",".join(sorted(plan.target_ids)) or "none"
+            elevated_args = ["--modify-components", "--dir", str(install_dir), "--components", comp_arg]
+            if args.silent:
+                elevated_args.append("--silent")
+            try:
+                return relaunch_elevated(
+                    elevated_args,
+                    gui_mode=not (args.silent or args.headless or not has_gui_display()),
+                    silent=args.silent,
+                    entry_module="packwrx.runtime.uninstall_entry",
+                )
+            except Exception as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 1
+
+        ok, msg = apply_component_changes(
+            install_dir,
+            plan.target_ids,
+            log_cb=None if args.silent else (lambda m: print(f"[PackWrx] {m}", flush=True)),
+        )
+        stream = sys.stdout if ok else sys.stderr
+        if not args.silent or not ok:
+            print(msg, file=stream)
+        return 0 if ok else 1
+
+    # Detect dedicated updater vs GUI Maintenance Tool vs explicit Uninstall.
     exe_stem = Path(sys.executable).stem.lower() if getattr(sys, "frozen", False) else ""
     dedicated_stems = {"packwrx-updater"}
     updater_exe_name = manifest.online.auto_update.updater_executable_name
@@ -197,10 +279,38 @@ def main(argv: list[str] | None = None) -> int:
     is_dedicated_updater = exe_stem in dedicated_stems
     use_headless = args.silent or args.headless or not has_gui_display()
 
+    if args.maintenance:
+        if args.silent:
+            print(
+                "ERROR: --maintenance requires interactive GUI or terminal mode. "
+                "Use --modify-components, --apply-update, or --uninstall with --silent.",
+                file=sys.stderr,
+            )
+            return 2
+        if use_headless:
+            return run_headless_maintenance(manifest, bundle_dir, install_dir)
+        try:
+            from packwrx.ui.maintenance import run_gui_maintenance
+
+            return run_gui_maintenance(manifest, bundle_dir, install_dir)
+        except ImportError:
+            return run_headless_maintenance(manifest, bundle_dir, install_dir)
+
     if not args.uninstall:
         if is_dedicated_updater or use_headless:
             print(
                 "Refusing to uninstall without explicit --uninstall flag in updater or headless mode.",
+                file=sys.stderr,
+            )
+            print(_usage_text(manifest.app.effective_display_name, manifest.app.version), file=sys.stderr)
+            return 2
+        try:
+            from packwrx.ui.maintenance import run_gui_maintenance
+
+            return run_gui_maintenance(manifest, bundle_dir, install_dir)
+        except ImportError:
+            print(
+                "Refusing to uninstall without explicit --uninstall flag when GUI components are unavailable.",
                 file=sys.stderr,
             )
             print(_usage_text(manifest.app.effective_display_name, manifest.app.version), file=sys.stderr)
@@ -224,15 +334,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         from packwrx.ui.wizard import run_gui_uninstaller
 
-        return run_gui_uninstaller(manifest, bundle_dir, install_dir)
+        return run_gui_uninstaller(
+            manifest,
+            bundle_dir,
+            install_dir,
+            auto_start=args.confirm_uninstall,
+        )
     except ImportError:
-        if not args.uninstall:
-            print(
-                "Refusing to uninstall without explicit --uninstall flag when GUI components are unavailable.",
-                file=sys.stderr,
-            )
-            print(_usage_text(manifest.app.effective_display_name, manifest.app.version), file=sys.stderr)
-            return 2
         return run_headless_uninstaller(manifest, bundle_dir, install_dir, silent=args.silent)
 
 
