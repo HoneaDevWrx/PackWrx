@@ -12,7 +12,7 @@
 | `packages` | No | Optional selectable components (`id`, `name`, `description`, `default_selected`, `required`, `archive_path`, `subpath`, `sha256`, `version`, `remote_path`) |
 | `dependencies` | No | Pre-install checks (`id`, `name`, `platform`, `kind`, `target`, `min_version`, `required`, `install_hint`) |
 | `theme` | No | Theme `preset` + granular hex color & `corner_radius` overrides |
-| `branding` | No | `icon` (`.ico`/`.png`/`.svg`), `logo`, `sidebar_banner`, `hero_banner`, `show_publisher_footer`, `footer_text`, `footer_url` |
+| `branding` | No | `icon` (`.ico`/`.png`/`.svg`), `logo`, `sidebar_banner`, `hero_banner` (aspect-preserving 2× HiDPI Welcome banner SVG/PNG; falls back to a generated theme banner if omitted), `show_publisher_footer`, `footer_text`, `footer_url` |
 | `custom_pages` | No | Declarative JSON wizard pages (`id`, `title`, `subtitle`, `position`, `fields`) |
 | `hooks` | No | Python hook module (`script`, optional `class_name`) |
 | `uninstaller` | No | `mode` (`gui` \| `script` \| `none`), `executable_name` (default `"uninstall"`, validated safe) |
@@ -33,6 +33,11 @@ Authentication (`online.auth`):
 
 Periodic Auto-Updates (`online.auto_update`):
 - `enabled` (bool, default `true`), `interval_hours` (int `1..720`, default `6`), `check_on_logon` (bool), `mode` (`"notify"` \| `"auto"` \| `"check_only"`), `defer_if_running` (bool), `allow_user_opt_out` (bool), `default_checked` (bool), `relaunch_if_was_running` (bool), `updater_executable_name` (default `"packwrx-updater"`).
+
+## Generated Repository Manifest (`packwrx repo-manifest`) & Receipt Fields
+
+- **`latest.json` `packwrxVersion`:** `packwrx repo-manifest` emits the packaging framework version as `packwrxVersion`. Installed Maintenance Tools compare this value against their own `packwrxVersion` in `.hdw-install.json` and offer **Update Maintenance Tool & Restart** (`--update-framework-only` / `--apply-framework-update`) when a newer installer framework release is available.
+- **`.hdw-install.json` `componentFiles`:** Maps each installed component ID to the relative files it owns so the Maintenance Tool (`--maintenance` / `--modify-components`) can cleanly add, remove, or repair individual components without disturbing shared files.
 
 ## Path Template Variables
 
