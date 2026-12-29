@@ -38,7 +38,7 @@ from packwrx.engine.os_integration import default_install_dir
 from packwrx.engine.remote import RuntimeCredentials, test_remote_connection
 from packwrx.schema.manifest import CustomPageConfig, OnlineConfig, PackWrxManifest
 from packwrx.themes.presets import ResolvedTheme
-from packwrx.ui.assets import load_pixmap
+from packwrx.ui.assets import load_pixmap, render_fallback_hero_banner
 
 
 def _header_block(title: str, subtitle: str) -> QVBoxLayout:
@@ -56,7 +56,7 @@ def _header_block(title: str, subtitle: str) -> QVBoxLayout:
 
 
 class WelcomePage(QWidget):
-    """Branded landing page showcasing app hero banner, tagline, and highlights."""
+    """Crisp branded landing page anchored by a full-width vector hero banner."""
 
     def __init__(
         self,
@@ -69,59 +69,80 @@ class WelcomePage(QWidget):
         super().__init__()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(10)
+        layout.setSpacing(14)
 
-        hero = QFrame()
-        hero.setObjectName("HeroCard")
-        hero_layout = QHBoxLayout(hero)
-        hero_layout.setContentsMargins(16, 14, 16, 14)
-        hero_layout.setSpacing(14)
-
+        # Full-width hero banner card (SVG banner or crisp architectural fallback)
+        banner_frame = QFrame()
+        banner_frame.setObjectName("BannerFrame")
+        banner_lay = QVBoxLayout(banner_frame)
+        banner_lay.setContentsMargins(1, 1, 1, 1)
+        banner_lbl = QLabel()
+        banner_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         if hero_banner_path and hero_banner_path.is_file():
-            banner_lbl = QLabel()
-            banner_lbl.setPixmap(load_pixmap(hero_banner_path, 160, 100))
-            banner_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            hero_layout.addWidget(banner_lbl)
+            pm = load_pixmap(hero_banner_path, 580, 203)
         else:
-            icon_lbl = QLabel()
-            icon_lbl.setPixmap(load_pixmap(logo_path, 68, 68))
-            icon_lbl.setFixedSize(68, 68)
-            hero_layout.addWidget(icon_lbl)
+            pm = render_fallback_hero_banner(manifest, theme, logo_path, 580, 203)
+        banner_lbl.setPixmap(pm)
+        banner_lbl.setStyleSheet("border: none; background: transparent;")
+        banner_lay.addWidget(banner_lbl)
+        layout.addWidget(banner_frame)
 
-        text_col = QVBoxLayout()
-        text_col.setSpacing(6)
+        # Title, tagline & concise description
+        copy_col = QVBoxLayout()
+        copy_col.setSpacing(6)
         welcome_lbl = QLabel(f"Install {manifest.app.effective_display_name}")
         welcome_lbl.setObjectName("PageTitle")
         welcome_lbl.setWordWrap(True)
-        text_col.addWidget(welcome_lbl)
+        copy_col.addWidget(welcome_lbl)
 
         tagline = manifest.app.tagline or f"Version {manifest.app.version} by {manifest.app.publisher}"
         tag_lbl = QLabel(tagline)
-        tag_lbl.setStyleSheet(f"color: {theme.accent_primary}; font-size: 13.5px; font-weight: 600;")
+        tag_lbl.setStyleSheet(f"color: {theme.text_secondary}; font-size: 13.5px; font-weight: 500;")
         tag_lbl.setWordWrap(True)
-        text_col.addWidget(tag_lbl)
+        copy_col.addWidget(tag_lbl)
 
         if manifest.app.description:
             desc_lbl = QLabel(manifest.app.description)
-            desc_lbl.setStyleSheet(f"color: {theme.text_secondary}; font-size: 12.5px;")
+            desc_lbl.setStyleSheet(f"color: {theme.text_muted}; font-size: 12.5px; line-height: 1.4;")
             desc_lbl.setWordWrap(True)
-            text_col.addWidget(desc_lbl)
+            copy_col.addWidget(desc_lbl)
 
-        hero_layout.addLayout(text_col, 1)
-        layout.addWidget(hero)
+        layout.addLayout(copy_col)
+
+        # Flat horizontal metadata strip
+        meta_strip = QFrame()
+        meta_strip.setObjectName("MetaStrip")
+        m_lay = QHBoxLayout(meta_strip)
+        m_lay.setContentsMargins(14, 10, 14, 10)
+        m_lay.setSpacing(18)
+
+        def _add_meta_item(label: str, value: str) -> None:
+            col = QVBoxLayout()
+            col.setSpacing(1)
+            k = QLabel(label.upper())
+            k.setStyleSheet(f"color: {theme.text_muted}; font-size: 10px; font-weight: 700; letter-spacing: 0.6px;")
+            v = QLabel(value)
+            v.setStyleSheet(f"color: {theme.text_primary}; font-size: 12.5px; font-weight: 600;")
+            col.addWidget(k)
+            col.addWidget(v)
+            m_lay.addLayout(col)
+
+        _add_meta_item("Version", manifest.app.version)
+        _add_meta_item("Publisher", manifest.app.publisher)
+        if manifest.packages:
+            _add_meta_item("Packages", f"{len(manifest.packages)} components")
+        m_lay.addStretch(1)
+        layout.addWidget(meta_strip)
 
         if existing_installations:
             ex = existing_installations[0]
             ex_card = QFrame()
-            ex_card.setObjectName("GlassCard")
-            ex_card.setStyleSheet(
-                f"#GlassCard {{ border: 1px solid {theme.warning}; }}"
-            )
+            ex_card.setObjectName("CalloutWarning")
             ex_lay = QVBoxLayout(ex_card)
-            ex_lay.setContentsMargins(12, 10, 12, 10)
-            ex_lay.setSpacing(4)
+            ex_lay.setContentsMargins(14, 10, 14, 10)
+            ex_lay.setSpacing(3)
             ex_hdr = QLabel("PREVIOUS INSTALLATION DETECTED")
-            ex_hdr.setStyleSheet(f"color: {theme.warning}; font-size: 11px; font-weight: 700; letter-spacing: 0.6px;")
+            ex_hdr.setStyleSheet(f"color: {theme.warning}; font-size: 10.5px; font-weight: 700; letter-spacing: 0.6px;")
             ex_lay.addWidget(ex_hdr)
             ex_ver_label = (
                 f"v{ex.installed_version}"
@@ -130,32 +151,12 @@ class WelcomePage(QWidget):
             )
             ex_txt = QLabel(
                 f"Found {ex_ver_label} at {ex.install_dir}. "
-                "Old packages will need to be removed and replaced with the new version."
+                "Existing files will be cleanly replaced during installation."
             )
             ex_txt.setStyleSheet(f"color: {theme.text_secondary}; font-size: 12px;")
             ex_txt.setWordWrap(True)
             ex_lay.addWidget(ex_txt)
             layout.addWidget(ex_card)
-
-        if manifest.app.highlights:
-            hl_hdr = QLabel("WHAT'S INCLUDED")
-            hl_hdr.setObjectName("SectionHeading")
-            layout.addWidget(hl_hdr)
-
-            for item in manifest.app.highlights[:5]:
-                card = QFrame()
-                card.setObjectName("HighlightCard")
-                c_lay = QHBoxLayout(card)
-                c_lay.setContentsMargins(12, 7, 12, 7)
-                c_lay.setSpacing(10)
-                dot = QLabel("✦")
-                dot.setStyleSheet(f"color: {theme.accent_primary}; font-weight: 700;")
-                c_lay.addWidget(dot)
-                lbl = QLabel(item)
-                lbl.setStyleSheet(f"color: {theme.text_secondary}; font-size: 12.5px;")
-                lbl.setWordWrap(True)
-                c_lay.addWidget(lbl, 1)
-                layout.addWidget(card)
 
         layout.addStretch(1)
 
@@ -257,21 +258,18 @@ class DependenciesPage(QWidget):
             row.setSpacing(10)
 
             if st.satisfied:
-                badge_txt, badge_clr = "PASS", t.success
+                badge_txt, badge_obj = "PASS", "StatusPillPass"
             elif st.rule.required:
-                badge_txt, badge_clr = "REQUIRED", t.danger
+                badge_txt, badge_obj = "REQUIRED", "StatusPillRequired"
                 missing_required += 1
             else:
-                badge_txt, badge_clr = "OPTIONAL", t.warning
+                badge_txt, badge_obj = "OPTIONAL", "StatusPillOptional"
                 missing_optional += 1
 
             badge = QLabel(badge_txt)
-            badge.setFixedWidth(74)
+            badge.setObjectName(badge_obj)
+            badge.setFixedWidth(78)
             badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            badge.setStyleSheet(
-                f"color: #090D16; background-color: {badge_clr}; border-radius: 6px; padding: 3px 6px; "
-                "font-size: 10.5px; font-weight: 700;"
-            )
             row.addWidget(badge)
 
             col = QVBoxLayout()
@@ -657,14 +655,13 @@ class OptionsPage(QWidget):
 
         # Existing installation replacement confirmation card
         self.existing_card = QFrame()
-        self.existing_card.setObjectName("GlassCard")
-        self.existing_card.setStyleSheet(f"#GlassCard {{ border: 1px solid {theme.warning}; }}")
+        self.existing_card.setObjectName("CalloutWarning")
         ex_lay = QVBoxLayout(self.existing_card)
         ex_lay.setContentsMargins(14, 10, 14, 10)
         ex_lay.setSpacing(6)
 
         ex_hdr = QLabel("EXISTING INSTALLATION DETECTED")
-        ex_hdr.setStyleSheet(f"color: {theme.warning}; font-size: 11.5px; font-weight: 700; letter-spacing: 0.6px;")
+        ex_hdr.setStyleSheet(f"color: {theme.warning}; font-size: 10.5px; font-weight: 700; letter-spacing: 0.6px;")
         ex_lay.addWidget(ex_hdr)
 
         self.existing_detail_lbl = QLabel("")
@@ -945,13 +942,21 @@ class InstallingPage(QWidget):
         c_lay.setContentsMargins(16, 16, 16, 16)
         c_lay.setSpacing(10)
 
+        status_row = QHBoxLayout()
         self.status_label = QLabel("Preparing...")
         self.status_label.setStyleSheet("font-weight: 600;")
-        c_lay.addWidget(self.status_label)
+        status_row.addWidget(self.status_label, 1)
+
+        self.percent_lbl = QLabel("0%")
+        self.percent_lbl.setStyleSheet("font-family: Consolas, monospace; font-size: 12px; font-weight: 600;")
+        status_row.addWidget(self.percent_lbl)
+        c_lay.addLayout(status_row)
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(8)
         c_lay.addWidget(self.progress_bar)
 
         self.log_box = QPlainTextEdit()
@@ -963,6 +968,7 @@ class InstallingPage(QWidget):
 
     def set_progress(self, pct: int, message: str) -> None:
         self.progress_bar.setValue(pct)
+        self.percent_lbl.setText(f"{max(0, min(100, int(pct)))}%")
         if message:
             self.status_label.setText(message)
 
@@ -981,19 +987,24 @@ class FinishPage(QWidget):
         layout.setSpacing(14)
 
         hero = QFrame()
-        hero.setObjectName("HeroCard")
+        hero.setObjectName("CalloutSuccess")
         h_lay = QHBoxLayout(hero)
         h_lay.setContentsMargins(18, 18, 18, 18)
         h_lay.setSpacing(14)
 
-        icon_lbl = QLabel()
-        icon_lbl.setPixmap(load_pixmap(logo_path, 56, 56))
-        h_lay.addWidget(icon_lbl)
+        check_badge = QLabel("✓")
+        check_badge.setFixedSize(40, 40)
+        check_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        check_badge.setStyleSheet(
+            f"background-color: {theme.success}; color: #090D16; border-radius: 20px; "
+            "font-size: 20px; font-weight: 700;"
+        )
+        h_lay.addWidget(check_badge)
 
         col = QVBoxLayout()
         col.setSpacing(4)
         badge = QLabel("INSTALLATION COMPLETE")
-        badge.setStyleSheet(f"color: {theme.success}; font-size: 11px; font-weight: 700; letter-spacing: 0.7px;")
+        badge.setStyleSheet(f"color: {theme.success}; font-size: 10.5px; font-weight: 700; letter-spacing: 0.7px;")
         col.addWidget(badge)
 
         self.title_lbl = QLabel(f"{manifest.app.effective_display_name} v{manifest.app.version} is ready")

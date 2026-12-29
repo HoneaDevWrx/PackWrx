@@ -114,8 +114,8 @@ def test_neuralstudio_theme_preset() -> None:
     )
     resolved = resolve_theme(manifest.theme)
     assert resolved.name == "neuralstudio"
-    assert resolved.bg_primary == "#070C14"
-    assert resolved.accent_primary == "#22D3EE"
+    assert resolved.bg_primary == "#0A0F14"
+    assert resolved.accent_primary == "#0891B2"
     assert resolved.accent_secondary == "#10B981"
 
 

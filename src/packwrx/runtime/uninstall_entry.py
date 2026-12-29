@@ -21,6 +21,7 @@ from packwrx.engine.maintenance import (
     plan_component_changes,
 )
 from packwrx.engine.online_updater import (
+    apply_framework_update,
     apply_installed_app_update,
     check_installed_app_update,
     load_updater_state,
@@ -48,12 +49,14 @@ def _usage_text(app_name: str | None = None, app_version: str | None = None) -> 
         "Options:\n"
         "  --maintenance         Open the interactive Maintenance Tool (GUI or terminal)\n"
         "  --modify              Alias for --maintenance\n"
+        "  --view <section>      Initial Maintenance Tool view (home|updates|components|uninstall)\n"
         "  --modify-components   Add or remove installed components\n"
         "  --components <ids>    Comma-separated component IDs or tokens (all, default, minimal, none)\n"
         "  --skip-components <ids> Comma-separated optional component IDs to remove\n"
         "  --list-components     List available components and installed status\n"
         "  --check-updates       Check for available application updates\n"
         "  --apply-update        Download and apply the latest available update\n"
+        "  --apply-framework-update Update only the PackWrx Maintenance Tool framework\n"
         "  --update-ui           Open the interactive update dialog (when GUI is available)\n"
         "  --status              Print install receipt and updater state as JSON\n"
         "  --json                Emit JSON output for --check-updates\n"
@@ -193,6 +196,27 @@ def main(argv: list[str] | None = None) -> int:
             print(status.message)
         return 0 if status.status != "error" else 1
 
+    if args.apply_framework_update:
+        if (scope == "machine" or not is_dir_writable_by_current_user(install_dir)) and not is_elevated():
+            try:
+                return relaunch_elevated(
+                    raw_argv,
+                    gui_mode=not (args.silent or args.headless or not has_gui_display()),
+                    silent=args.silent,
+                    entry_module="packwrx.runtime.uninstall_entry",
+                )
+            except Exception as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 1
+        ok, msg = apply_framework_update(
+            install_dir,
+            log_cb=None if args.silent else (lambda m: print(f"[PackWrx] {m}", flush=True)),
+        )
+        stream = sys.stdout if ok else sys.stderr
+        if not args.silent or not ok:
+            print(msg, file=stream)
+        return 0 if ok else 1
+
     if args.apply_update:
         if scope == "machine" and not is_elevated():
             try:
@@ -292,7 +316,12 @@ def main(argv: list[str] | None = None) -> int:
         try:
             from packwrx.ui.maintenance import run_gui_maintenance
 
-            return run_gui_maintenance(manifest, bundle_dir, install_dir)
+            return run_gui_maintenance(
+                manifest,
+                bundle_dir,
+                install_dir,
+                initial_view=args.maintenance_view or "home",
+            )
         except ImportError:
             return run_headless_maintenance(manifest, bundle_dir, install_dir)
 
@@ -307,7 +336,12 @@ def main(argv: list[str] | None = None) -> int:
         try:
             from packwrx.ui.maintenance import run_gui_maintenance
 
-            return run_gui_maintenance(manifest, bundle_dir, install_dir)
+            return run_gui_maintenance(
+                manifest,
+                bundle_dir,
+                install_dir,
+                initial_view=args.maintenance_view or "home",
+            )
         except ImportError:
             print(
                 "Refusing to uninstall without explicit --uninstall flag when GUI components are unavailable.",

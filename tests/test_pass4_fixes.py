@@ -174,9 +174,10 @@ def test_windows_cli_only_creates_updater_and_uninstaller_shortcuts(tmp_path: Pa
 
     names = [p.name for p in created]
     assert "Check for TestP4 Updates.lnk" in names
+    assert "TestP4 Maintenance.lnk" in names
     assert "Uninstall TestP4.lnk" in names
     assert "TestP4.lnk" not in names
-    assert len(shortcuts) == 2
+    assert len(shortcuts) == 3
 
 
 def test_abort_policy_does_not_block_autoupdate_flag() -> None:

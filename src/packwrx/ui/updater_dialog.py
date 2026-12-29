@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -24,15 +25,19 @@ from PySide6.QtWidgets import (
 from packwrx.engine.elevation import is_elevated, relaunch_elevated
 from packwrx.engine.online_updater import (
     AppUpdateStatus,
+    apply_framework_update,
     apply_installed_app_update,
     check_installed_app_update,
+    load_updater_state,
     skip_version,
 )
+from packwrx.engine.receipt import InstallReceipt
 from packwrx.engine.security import is_safe_web_url, resolve_bundle_file
 from packwrx.schema.manifest import PackWrxManifest
 from packwrx.themes.presets import ResolvedTheme, resolve_theme
 from packwrx.themes.stylesheet import build_stylesheet
 from packwrx.ui.assets import load_pixmap, load_window_icon
+from packwrx.ui.style import apply_packwrx_style
 from packwrx.ui.widgets import FramelessTitleBar
 
 
@@ -72,18 +77,44 @@ class _ApplyUpdateWorker(QThread):
             self.finished_result.emit(False, str(exc))
 
 
-class _ElevateUpdateWorker(QThread):
-    finished_code = Signal(int, str)
+class _ApplyFrameworkUpdateWorker(QThread):
+    progress = Signal(int, str)
+    log = Signal(str)
+    finished_result = Signal(bool, str)
 
-    def __init__(self, install_dir: Path) -> None:
+    def __init__(self, install_dir: Path, status: AppUpdateStatus) -> None:
         super().__init__()
         self._install_dir = install_dir
+        self._status = status
 
     def run(self) -> None:
         try:
+            ok, msg = apply_framework_update(
+                self._install_dir,
+                status=self._status,
+                progress_cb=lambda pct, text: self.progress.emit(pct, text),
+                log_cb=lambda text: self.log.emit(text),
+            )
+            self.finished_result.emit(ok, msg)
+        except Exception as exc:
+            self.finished_result.emit(False, str(exc))
+
+
+class _ElevateUpdateWorker(QThread):
+    finished_code = Signal(int, str)
+
+    def __init__(self, install_dir: Path, *, framework_only: bool = False) -> None:
+        super().__init__()
+        self._install_dir = install_dir
+        self._framework_only = framework_only
+
+    def run(self) -> None:
+        flag = "--apply-framework-update" if self._framework_only else "--apply-update"
+        try:
             rc = relaunch_elevated(
-                ["--apply-update", "--dir", str(self._install_dir)],
+                [flag, "--silent", "--dir", str(self._install_dir)],
                 gui_mode=True,
+                silent=True,
                 entry_module="packwrx.runtime.uninstall_entry",
             )
             self.finished_code.emit(rc, "")
@@ -122,6 +153,7 @@ class UpdateDialog(QWidget):
         self.setMinimumSize(540, 380)
 
         self._build_ui()
+        apply_packwrx_style(self, self.theme)
         self.setStyleSheet(build_stylesheet(self.theme))
 
         if initial_status is not None:
@@ -196,7 +228,31 @@ class UpdateDialog(QWidget):
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 0)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(8)
         s_lay.addWidget(self.progress_bar)
+
+        self.fw_update_card = QFrame()
+        self.fw_update_card.setObjectName("CalloutAccent")
+        fw_lay = QVBoxLayout(self.fw_update_card)
+        fw_lay.setContentsMargins(12, 10, 12, 10)
+        fw_lay.setSpacing(6)
+        fw_hdr = QLabel("INSTALLER FRAMEWORK UPDATE")
+        fw_hdr.setStyleSheet(
+            f"color: {self.theme.accent_secondary}; font-size: 10px; font-weight: 700; letter-spacing: 0.6px;"
+        )
+        fw_lay.addWidget(fw_hdr)
+        self.fw_update_detail_lbl = QLabel("")
+        self.fw_update_detail_lbl.setStyleSheet(f"color: {self.theme.text_secondary}; font-size: 12px;")
+        self.fw_update_detail_lbl.setWordWrap(True)
+        fw_lay.addWidget(self.fw_update_detail_lbl)
+        self.fw_update_btn = QPushButton("Update Maintenance Tool && Restart")
+        self.fw_update_btn.setObjectName("PrimaryButton")
+        self.fw_update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.fw_update_btn.clicked.connect(self._on_framework_update_now)
+        fw_lay.addWidget(self.fw_update_btn, 0, Qt.AlignmentFlag.AlignLeft)
+        self.fw_update_card.setVisible(False)
+        s_lay.addWidget(self.fw_update_card)
 
         self.log_box = QPlainTextEdit()
         self.log_box.setReadOnly(True)
@@ -250,6 +306,16 @@ class UpdateDialog(QWidget):
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(100 if status.status == "up_to_date" else 0)
         self.notes_btn.setVisible(is_safe_web_url(status.release_notes_url))
+
+        fw_avail = bool(status.framework_update_available and status.framework_asset is not None)
+        if fw_avail:
+            self.fw_update_detail_lbl.setText(
+                f"PackWrx Maintenance Tool v{status.latest_packwrx_version} is available "
+                f"(installed: v{status.current_packwrx_version})."
+            )
+            self.fw_update_card.setVisible(True)
+        else:
+            self.fw_update_card.setVisible(False)
 
         if status.status == "update_available":
             self.title_lbl.setText(f"Update Available: v{status.latest_version}")
@@ -327,16 +393,77 @@ class UpdateDialog(QWidget):
         if msg:
             self.detail_lbl.setText(msg)
 
+    def _on_framework_update_now(self) -> None:
+        if not self._status or not self._status.framework_update_available:
+            return
+        if (self._apply_worker and self._apply_worker.isRunning()) or (
+            getattr(self, "_elevate_worker", None) and self._elevate_worker.isRunning()
+        ):
+            return
+        self._updating_framework = True
+        self.fw_update_btn.setEnabled(False)
+        self.update_btn.setEnabled(False)
+        self.skip_btn.setEnabled(False)
+        self.close_btn.setEnabled(False)
+        self.title_lbl.setText("Updating Maintenance Tool...")
+        self.progress_bar.setRange(0, 0 if self._status.scope == "machine" and not is_elevated() else 100)
+        if self._status.scope == "machine" and not is_elevated():
+            self.detail_lbl.setText("Waiting for administrator approval...")
+            self._elevate_worker = _ElevateUpdateWorker(self.install_dir, framework_only=True)
+            self._elevate_worker.finished_code.connect(self._on_elevated_update_finished)
+            self._elevate_worker.start()
+            return
+        self.log_box.setVisible(True)
+        self._apply_worker = _ApplyFrameworkUpdateWorker(self.install_dir, self._status)
+        self._apply_worker.progress.connect(self._on_progress)
+        self._apply_worker.log.connect(self.log_box.appendPlainText)
+        self._apply_worker.finished_result.connect(self._on_apply_finished)
+        self._apply_worker.start()
+
+    def _relaunch_updated_maintenance(self) -> None:
+        receipt = InstallReceipt.load(self.install_dir)
+        exe_str = (receipt.uninstallerPath or receipt.updaterPath) if receipt else ""
+        exe = Path(exe_str) if exe_str else None
+        if exe is None or not exe.is_file():
+            return
+        cmd = [str(exe), "--maintenance", "--view", "updates", "--dir", str(self.install_dir)]
+        try:
+            if os.name == "nt":
+                subprocess.Popen(
+                    cmd,
+                    cwd=str(self.install_dir),
+                    creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+                    close_fds=True,
+                )
+            else:
+                subprocess.Popen(
+                    cmd,
+                    cwd=str(self.install_dir),
+                    start_new_session=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                )
+        except OSError:
+            pass
+
     def _on_apply_finished(self, ok: bool, msg: str) -> None:
         self.close_btn.setEnabled(True)
         self.close_btn.setText("Close")
         if ok:
+            if getattr(self, "_updating_framework", False):
+                self._updating_framework = False
+                self._relaunch_updated_maintenance()
+                self.close()
+                return
             self.progress_bar.setValue(100)
             self.title_lbl.setText("Update Complete")
             self.detail_lbl.setText(msg)
             self.update_btn.setVisible(False)
             self.skip_btn.setVisible(False)
         else:
+            self._updating_framework = False
+            self.fw_update_btn.setEnabled(True)
             self.title_lbl.setText("Update Failed")
             self.detail_lbl.setText(msg)
             self.update_btn.setEnabled(True)
@@ -345,7 +472,10 @@ class UpdateDialog(QWidget):
     def _on_elevated_update_finished(self, rc: int, err: str) -> None:
         self.progress_bar.setRange(0, 100)
         self.close_btn.setEnabled(True)
+        is_fw = bool(getattr(self, "_updating_framework", False))
+        self._updating_framework = False
         if err:
+            self.fw_update_btn.setEnabled(True)
             self.title_lbl.setText("Elevation Failed")
             self.detail_lbl.setText(err)
             self.update_btn.setEnabled(True)
@@ -353,6 +483,10 @@ class UpdateDialog(QWidget):
             QMessageBox.critical(self, "Elevation Failed", err)
             return
         if rc == 0:
+            if is_fw:
+                self._relaunch_updated_maintenance()
+                self.close()
+                return
             self.title_lbl.setText("Update Complete")
             self.detail_lbl.setText(
                 f"{self.manifest.app.effective_display_name} was updated cleanly."
@@ -362,16 +496,19 @@ class UpdateDialog(QWidget):
             self.skip_btn.setVisible(False)
             self.close_btn.setText("Close")
         elif rc in ((1223,) if os.name == "nt" else (1223, 126, 127)):
+            self.fw_update_btn.setEnabled(True)
             self.title_lbl.setText(f"Update Available: v{self._status.latest_version}" if self._status else "Update Available")
             self.detail_lbl.setText("Administrator prompt was cancelled.")
             self.update_btn.setEnabled(True)
             self.skip_btn.setEnabled(True)
         else:
+            self.fw_update_btn.setEnabled(True)
+            detail = str(load_updater_state(self.install_dir).get("lastError") or "") or f"Elevated updater exited with code {rc}."
             self.title_lbl.setText("Update Failed")
-            self.detail_lbl.setText(f"Elevated updater exited with code {rc}.")
+            self.detail_lbl.setText(detail)
             self.update_btn.setEnabled(True)
             self.skip_btn.setEnabled(True)
-            QMessageBox.critical(self, "Update Failed", f"Elevated updater exited with code {rc}.")
+            QMessageBox.critical(self, "Update Failed", detail)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         elev = getattr(self, "_elevate_worker", None)

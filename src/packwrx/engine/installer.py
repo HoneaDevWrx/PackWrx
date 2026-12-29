@@ -594,7 +594,11 @@ class InstallEngine:
         delegated_cmd, temp_dl_dir, eff_manifest = res
         try:
             ctx.set_progress(55, "Running verified remote setup package...")
-            proc = subprocess.run(delegated_cmd, check=False)
+            proc = subprocess.run(
+                delegated_cmd,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                check=False,
+            )
             if proc.returncode != 0:
                 raise RuntimeError(f"Remote setup package exited with code {proc.returncode}.")
             rec = InstallReceipt.load(install_dir)
@@ -1502,7 +1506,7 @@ class InstallEngine:
                 )
                 shortcuts.append(str(upd_lnk))
 
-            if manifest.packages and uninstaller_path and uninstaller_path.suffix.lower() == ".exe":
+            if (manifest.packages or manifest.online.enabled) and uninstaller_path and uninstaller_path.suffix.lower() == ".exe":
                 mlnk = create_windows_shortcut(
                     folder / f"{manifest.app.name} Maintenance.lnk",
                     uninstaller_path,
@@ -1633,6 +1637,162 @@ class InstallEngine:
             ]
 
         return shortcuts, symlinks, path_entries, reg_key, desktop_file, icon_file, linux_profile_files
+
+    def run_framework_update(
+        self,
+        install_dir: str | Path,
+        platform_name: str | None = None,
+        log_cb=None,
+    ) -> InstallReceipt:
+        """Update only the PackWrx runtime/maintenance framework in install_dir without touching app payload."""
+        inst_dir = Path(install_dir).resolve()
+        receipt = InstallReceipt.load(inst_dir)
+        if receipt is None:
+            raise RuntimeError(f"Install receipt not found at {inst_dir / RECEIPT_FILENAME}")
+        if receipt.appId and receipt.appId != self.manifest.app.id:
+            raise RuntimeError(
+                f"Framework installer app ID '{self.manifest.app.id}' does not match installed app '{receipt.appId}'."
+            )
+
+        plat = platform_name or receipt.platform or ("windows" if os.name == "nt" else "linux")
+        effective_scope = receipt.scope if receipt.scope in ("user", "machine") else self.manifest.install.scope
+        installed_app_ver = receipt.version or self.manifest.app.version
+
+        def _emit(msg: str) -> None:
+            if log_cb:
+                log_cb(msg)
+
+        with acquire_install_lock(self.manifest.app.id, scope=effective_scope):
+            _emit(f"Updating PackWrx framework to v{__version__} for {receipt.appName or self.manifest.app.effective_display_name}...")
+            _cleanup_stale_old_binaries(inst_dir)
+
+            # Preserve installed app version & scope so the refreshed Maintenance Tool still detects pending app updates.
+            meta_dir = inst_dir / ".packwrx"
+            meta_dir.mkdir(parents=True, exist_ok=True)
+            updated_manifest = self.manifest.model_copy(deep=True)
+            updated_manifest.app.version = installed_app_ver
+            updated_manifest.install.scope = effective_scope  # type: ignore[assignment]
+            updated_manifest.online.auth = updated_manifest.online.auth.sanitized_copy()
+            (meta_dir / "manifest.json").write_text(updated_manifest.to_json(), encoding="utf-8")
+
+            for folder_name in ("hooks", "assets"):
+                src_sub = self.bundle_dir / folder_name
+                dst_sub = meta_dir / folder_name
+                if src_sub.is_dir() and src_sub.resolve() != dst_sub.resolve():
+                    shutil.copytree(src_sub, dst_sub, dirs_exist_ok=True)
+
+            # Deploy updated uninstaller / updater helper binaries (preserves credentials.dat untouched).
+            mode = updated_manifest.uninstaller.mode
+            auto_upd_needed = bool(
+                updated_manifest.online.enabled and updated_manifest.online.auto_update.enabled
+            )
+            base_name = updated_manifest.uninstaller.executable_name or "uninstall"
+            upd_base = updated_manifest.online.auto_update.updater_executable_name or "packwrx-updater"
+            current_exe = Path(sys.executable).resolve() if getattr(sys, "frozen", False) else None
+            new_files = list(receipt.files)
+            uninstaller_path = Path(receipt.uninstallerPath) if receipt.uninstallerPath else None
+            updater_path = Path(receipt.updaterPath) if receipt.updaterPath else None
+
+            if plat == "windows":
+                bundled_uninst = self.bundle_dir / "uninstaller" / f"{base_name}.exe"
+                bundled_upd = self.bundle_dir / "uninstaller" / f"{upd_base}.exe"
+                if mode == "gui" and bundled_uninst.is_file():
+                    dest = inst_dir / f"{base_name}.exe"
+                    if not (current_exe and dest.exists() and dest.resolve() == current_exe):
+                        self._copy_runtime_binary(bundled_uninst, dest)
+                    if dest.name not in new_files:
+                        new_files.append(dest.name)
+                    uninstaller_path = dest
+                    updater_path = dest
+                if auto_upd_needed and (mode != "gui" or uninstaller_path is None) and bundled_upd.is_file():
+                    dest_upd = inst_dir / f"{upd_base}.exe"
+                    if not (current_exe and dest_upd.exists() and dest_upd.resolve() == current_exe):
+                        self._copy_runtime_binary(bundled_upd, dest_upd)
+                    if dest_upd.name not in new_files:
+                        new_files.append(dest_upd.name)
+                    updater_path = dest_upd
+            else:
+                bundled_uninst = self.bundle_dir / "uninstaller" / base_name
+                bundled_upd = self.bundle_dir / "uninstaller" / upd_base
+                if mode == "gui" and bundled_uninst.is_file():
+                    dest = inst_dir / base_name
+                    self._copy_runtime_binary(bundled_uninst, dest)
+                    if dest.name not in new_files:
+                        new_files.append(dest.name)
+                    uninstaller_path = dest
+                    updater_path = dest
+                if auto_upd_needed and (mode != "gui" or uninstaller_path is None) and bundled_upd.is_file():
+                    dest_upd = inst_dir / upd_base
+                    self._copy_runtime_binary(bundled_upd, dest_upd)
+                    if dest_upd.name not in new_files:
+                        new_files.append(dest_upd.name)
+                    updater_path = dest_upd
+
+            interim_receipt = InstallReceipt(
+                **{
+                    **receipt.__dict__,
+                    "packwrxVersion": __version__,
+                    "uninstallerPath": str(uninstaller_path) if uninstaller_path else "",
+                    "updaterPath": str(updater_path) if updater_path else "",
+                    "files": sorted(set(new_files)),
+                }
+            )
+            add_to_path = bool(receipt.pathEntries)
+            desktop_sc = any(Path(s).parent.name.lower() == "desktop" for s in receipt.shortcuts)
+            ctx = InstallContext(
+                manifest=updated_manifest,
+                bundle_dir=self.bundle_dir,
+                install_dir=inst_dir,
+                selected_components=set(receipt.selectedComponents or []),
+                is_silent=True,
+                add_to_path=add_to_path,
+                create_desktop_shortcut=desktop_sc,
+                platform=plat,
+                scope=effective_scope,
+                enable_auto_update=bool(receipt.autoUpdateEnabled),
+                replace_existing_confirmed=True,
+                installed_files=list(interim_receipt.files),
+                log_callback=log_cb,
+            )
+            (
+                shortcuts,
+                symlinks,
+                path_entries,
+                reg_key,
+                desktop_file,
+                icon_file,
+                linux_profile_files,
+            ) = self.refresh_os_integration(
+                effective_manifest=updated_manifest,
+                install_dir=inst_dir,
+                old_receipt=interim_receipt,
+                installed_files=list(interim_receipt.files),
+                ctx=ctx,
+            )
+
+            updated_receipt = InstallReceipt(
+                **{
+                    **interim_receipt.__dict__,
+                    "shortcuts": shortcuts,
+                    "symlinks": symlinks,
+                    "pathEntries": path_entries,
+                    "uninstallRegistryKey": reg_key,
+                    "desktopFile": desktop_file,
+                    "iconFile": icon_file,
+                    "linuxProfileFiles": linux_profile_files,
+                }
+            )
+            updated_receipt.save(inst_dir)
+
+            if plat == "windows":
+                _normalize_windows_install_acls(inst_dir, log_cb=log_cb)
+            elif plat == "linux":
+                if effective_scope == "machine":
+                    _normalize_linux_machine_metadata(inst_dir)
+                write_linux_install_index(updated_receipt)
+
+            _emit(f"PackWrx framework updated cleanly to v{__version__}.")
+            return updated_receipt
 
     def launch_installed_app(self, main_exe: Path, args: list[str], ctx: InstallContext) -> None:
         ctx.log(f"Launching {main_exe}...")

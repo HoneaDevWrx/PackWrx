@@ -212,6 +212,7 @@ def _cmd_repo_manifest(args: argparse.Namespace) -> int:
             "schemaVersion": 1,
             "product": args.product or "app",
             "version": version,
+            "packwrxVersion": __version__,
             "publishedAtUtc": now_utc,
             "releaseNotesUrl": args.release_notes_url,
             "assets": {
@@ -230,6 +231,7 @@ def _cmd_repo_manifest(args: argparse.Namespace) -> int:
         payload = {
             "schemaVersion": 1,
             "version": version,
+            "packwrxVersion": __version__,
             "publishedAtUtc": now_utc,
             "releaseNotesUrl": args.release_notes_url,
             "platforms": {

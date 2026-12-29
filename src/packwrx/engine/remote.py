@@ -140,6 +140,8 @@ class RemoteReleaseManifest:
     release_notes_url: str | None = None
     platform_archive: RemoteAssetSpec | None = None
     platform_installer: RemoteAssetSpec | None = None
+    platform_online_installer: RemoteAssetSpec | None = None
+    packwrx_version: str | None = None
     packages: dict[str, RemotePackageSpec] = field(default_factory=dict)
     source_format: str = "packwrx"
 
@@ -203,12 +205,17 @@ def parse_remote_manifest(
                 kind="archive",
             )
             installer_spec = _parse_asset_dict(assets.get("windowsInstaller"), kind="installer")
+            online_installer_spec = _parse_asset_dict(assets.get("windowsOnlineInstaller"), kind="installer")
         else:
             archive_spec = _parse_asset_dict(
                 assets.get("linuxPayload") or assets.get("linuxTarGz"),
                 kind="archive",
             )
             installer_spec = _parse_asset_dict(assets.get("linuxInstaller"), kind="installer")
+            online_installer_spec = _parse_asset_dict(assets.get("linuxOnlineInstaller"), kind="installer")
+
+        raw_fw_ver = rel.get("packwrxVersion") or rel.get("frameworkVersion")
+        fw_ver = str(raw_fw_ver).strip() if raw_fw_ver is not None and str(raw_fw_ver).strip() else None
 
         return RemoteReleaseManifest(
             version=version,
@@ -216,6 +223,8 @@ def parse_remote_manifest(
             release_notes_url=rel.get("releaseNotesUrl"),
             platform_archive=archive_spec,
             platform_installer=installer_spec,
+            platform_online_installer=online_installer_spec,
+            packwrx_version=fw_ver,
             packages={},
             source_format="hdw_downloads",
         )
@@ -229,9 +238,11 @@ def parse_remote_manifest(
     plat_obj = platforms.get(platform_name) if isinstance(platforms, dict) else None
     archive_spec = None
     installer_spec = None
+    online_installer_spec = None
     if isinstance(plat_obj, dict):
         archive_spec = _parse_asset_dict(plat_obj.get("archive"), kind="archive")
         installer_spec = _parse_asset_dict(plat_obj.get("installer"), kind="installer")
+        online_installer_spec = _parse_asset_dict(plat_obj.get("onlineInstaller"), kind="installer")
         if archive_spec is None and ("url" in plat_obj or "path" in plat_obj):
             archive_spec = _parse_asset_dict(plat_obj, kind="archive")
 
@@ -253,11 +264,15 @@ def parse_remote_manifest(
     has_published_platform = isinstance(plat_obj, dict) and (
         archive_spec is not None
         or installer_spec is not None
+        or online_installer_spec is not None
         or isinstance(plat_obj.get("packages"), dict)
     )
     if has_published_platform:
         _merge_packages(raw_data.get("packages"))
         _merge_packages(plat_obj.get("packages"))
+
+    raw_fw_ver = raw_data.get("packwrxVersion") or raw_data.get("frameworkVersion")
+    fw_ver = str(raw_fw_ver).strip() if raw_fw_ver is not None and str(raw_fw_ver).strip() else None
 
     return RemoteReleaseManifest(
         version=version,
@@ -265,6 +280,8 @@ def parse_remote_manifest(
         release_notes_url=raw_data.get("releaseNotesUrl"),
         platform_archive=archive_spec,
         platform_installer=installer_spec,
+        platform_online_installer=online_installer_spec,
+        packwrx_version=fw_ver,
         packages=packages,
         source_format="packwrx",
     )
@@ -281,6 +298,11 @@ def select_asset(
     if pref == "installer":
         return manifest.platform_installer
     return manifest.platform_archive or manifest.platform_installer
+
+
+def select_framework_installer(manifest: RemoteReleaseManifest) -> RemoteAssetSpec | None:
+    """Select the smallest standalone installer binary (preferring online setup) for framework self-update."""
+    return manifest.platform_online_installer or manifest.platform_installer
 
 
 class _NoHttpsDowngradeRedirectHandler(urllib.request.HTTPRedirectHandler):

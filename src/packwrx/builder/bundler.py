@@ -134,6 +134,7 @@ PYINSTALLER_HIDDEN_IMPORTS: tuple[str, ...] = (
     "packwrx.ui.headless",
     "packwrx.ui.maintenance",
     "packwrx.ui.pages",
+    "packwrx.ui.style",
     "packwrx.ui.updater_dialog",
     "packwrx.ui.widgets",
     "packwrx.ui.wizard",
@@ -170,6 +171,7 @@ def _convert_icon_to_ico_subprocess(source_icon: Path, out_ico: Path) -> Path:
         env=env,
         capture_output=True,
         text=True,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         check=False,
     )
     if proc.returncode != 0 or not out_ico.is_file():
@@ -423,6 +425,7 @@ def _build_helper_binary(
                 "packwrx.ui.assets",
                 "packwrx.ui.maintenance",
                 "packwrx.ui.pages",
+                "packwrx.ui.style",
                 "packwrx.ui.updater_dialog",
                 "packwrx.ui.widgets",
                 "packwrx.ui.wizard",
@@ -439,7 +442,7 @@ def _build_helper_binary(
             add_datas=[],
             icon_ico=ico_for_pe,
             version_file=ver_file,
-            console=is_cli_target,
+            console=(is_cli_target and target_platform != "windows"),
             uac_admin=False,
             extra_hidden_imports=extra_hidden,
             omit_excludes=omit_excludes,

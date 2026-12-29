@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -35,6 +36,7 @@ from packwrx.engine.maintenance import (
 )
 from packwrx.engine.online_updater import (
     AppUpdateStatus,
+    apply_framework_update,
     apply_installed_app_update,
     check_installed_app_update,
     load_updater_state,
@@ -46,6 +48,7 @@ from packwrx.themes.presets import ResolvedTheme, resolve_theme
 from packwrx.themes.stylesheet import build_stylesheet
 from packwrx.ui.assets import load_pixmap, load_window_icon
 from packwrx.ui.pages import InstallingPage, UninstallConfirmPage
+from packwrx.ui.style import apply_packwrx_style
 from packwrx.ui.widgets import FramelessTitleBar, StepSidebar
 
 
@@ -77,6 +80,29 @@ class _ApplyUpdateWorker(QThread):
                 self._install_dir,
                 status=self._status,
                 scheduled=False,
+                progress_cb=lambda pct, text: self.progress.emit(pct, text),
+                log_cb=lambda text: self.log.emit(text),
+            )
+            self.finished_result.emit(ok, msg)
+        except Exception as exc:
+            self.finished_result.emit(False, str(exc))
+
+
+class _ApplyFrameworkUpdateWorker(QThread):
+    progress = Signal(int, str)
+    log = Signal(str)
+    finished_result = Signal(bool, str)
+
+    def __init__(self, install_dir: Path, status: AppUpdateStatus | None) -> None:
+        super().__init__()
+        self._install_dir = install_dir
+        self._status = status
+
+    def run(self) -> None:
+        try:
+            ok, msg = apply_framework_update(
+                self._install_dir,
+                status=self._status,
                 progress_cb=lambda pct, text: self.progress.emit(pct, text),
                 log_cb=lambda text: self.log.emit(text),
             )
@@ -157,6 +183,7 @@ class MaintenanceWizard(QWidget):
         bundle_dir: Path,
         install_dir: Path,
         initial_view: str = "home",
+        preview_status: AppUpdateStatus | None = None,
     ) -> None:
         super().__init__()
         self.manifest = manifest
@@ -167,7 +194,8 @@ class MaintenanceWizard(QWidget):
         self.logo_path = resolve_bundle_file(bundle_dir, manifest.branding.logo) or self.icon_path
 
         self._receipt: InstallReceipt | None = InstallReceipt.load(install_dir)
-        self._update_status: AppUpdateStatus | None = None
+        self._update_status: AppUpdateStatus | None = preview_status
+        self._preview_status: AppUpdateStatus | None = preview_status
         self._check_worker: _CheckUpdateWorker | None = None
         self._op_worker: QThread | None = None
         self._active_op_kind: str = ""
@@ -185,6 +213,7 @@ class MaintenanceWizard(QWidget):
         self.setMinimumSize(740, 480)
 
         self._build_ui()
+        apply_packwrx_style(self, self.theme)
         self.setStyleSheet(build_stylesheet(self.theme))
         self._refresh_home_summary()
 
@@ -232,6 +261,7 @@ class MaintenanceWizard(QWidget):
             self.logo_path,
             None,
             ["Maintenance", "Configure", "Progress", "Complete"],
+            section_title="MAINTENANCE",
         )
         body.addWidget(self.sidebar)
 
@@ -436,6 +466,32 @@ class MaintenanceWizard(QWidget):
         c_lay.addLayout(btn_row)
 
         lay.addWidget(card)
+
+        self.fw_update_card = QFrame()
+        self.fw_update_card.setObjectName("CalloutAccent")
+        fw_lay = QVBoxLayout(self.fw_update_card)
+        fw_lay.setContentsMargins(16, 12, 16, 12)
+        fw_lay.setSpacing(6)
+        fw_hdr = QLabel("INSTALLER FRAMEWORK UPDATE")
+        fw_hdr.setStyleSheet(
+            f"color: {self.theme.accent_secondary}; font-size: 10.5px; font-weight: 700; letter-spacing: 0.6px;"
+        )
+        fw_lay.addWidget(fw_hdr)
+        self.fw_update_detail_lbl = QLabel("")
+        self.fw_update_detail_lbl.setStyleSheet(f"color: {self.theme.text_secondary}; font-size: 12.5px;")
+        self.fw_update_detail_lbl.setWordWrap(True)
+        fw_lay.addWidget(self.fw_update_detail_lbl)
+        fw_btn_row = QHBoxLayout()
+        self.fw_update_btn = QPushButton("Update Maintenance Tool && Restart")
+        self.fw_update_btn.setObjectName("PrimaryButton")
+        self.fw_update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.fw_update_btn.clicked.connect(self._start_framework_update)
+        fw_btn_row.addWidget(self.fw_update_btn)
+        fw_btn_row.addStretch(1)
+        fw_lay.addLayout(fw_btn_row)
+        self.fw_update_card.setVisible(False)
+        lay.addWidget(self.fw_update_card)
+
         lay.addStretch(1)
         return page
 
@@ -457,6 +513,7 @@ class MaintenanceWizard(QWidget):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         inner = QWidget()
         inner_lay = QVBoxLayout(inner)
         inner_lay.setContentsMargins(0, 0, 6, 0)
@@ -472,7 +529,7 @@ class MaintenanceWizard(QWidget):
             row.setSpacing(3)
 
             top = QHBoxLayout()
-            cb = QCheckBox(comp.name)
+            cb = QCheckBox(comp.name.replace("&", "&&"))
             cb.setChecked(comp.required)
             cb.setEnabled(not comp.required)
             cb.stateChanged.connect(self._update_components_diff)
@@ -614,7 +671,10 @@ class MaintenanceWizard(QWidget):
     def _open_updates_page(self) -> None:
         self.stack.setCurrentIndex(1)
         self._sync_footer()
-        self._start_update_check()
+        if self._preview_status is not None:
+            self._on_update_check_done(self._preview_status)
+        else:
+            self._start_update_check()
 
     def _open_components_page(self) -> None:
         self._receipt = InstallReceipt.load(self.install_dir)
@@ -682,6 +742,7 @@ class MaintenanceWizard(QWidget):
         self._update_status = None
         self.recheck_btn.setEnabled(False)
         self.release_notes_btn.setVisible(False)
+        self.fw_update_card.setVisible(False)
         self.update_status_lbl.setText("Checking for updates...")
         self.update_detail_lbl.setText("Contacting configured release source...")
         if self.stack.currentIndex() == 1:
@@ -693,8 +754,21 @@ class MaintenanceWizard(QWidget):
     def _on_update_check_done(self, status: AppUpdateStatus) -> None:
         self._update_status = status
         self.recheck_btn.setEnabled(True)
+        fw_avail = bool(status.framework_update_available and status.framework_asset is not None)
+        if fw_avail:
+            self.fw_update_detail_lbl.setText(
+                f"PackWrx Maintenance Tool v{status.latest_packwrx_version} is available "
+                f"(installed: v{status.current_packwrx_version}). Update the Maintenance Tool first "
+                "to refresh the updater and component manager before applying application updates."
+            )
+            self.fw_update_card.setVisible(True)
+        else:
+            self.fw_update_card.setVisible(False)
         if status.status == "update_available":
-            self.update_status_lbl.setText(f"Update available: v{status.latest_version}")
+            if fw_avail and status.latest_version == status.current_version and not status.package_updates:
+                self.update_status_lbl.setText(f"Maintenance Tool update available: v{status.latest_packwrx_version}")
+            else:
+                self.update_status_lbl.setText(f"Update available: v{status.latest_version}")
             self.update_detail_lbl.setText(status.message)
         elif status.status == "up_to_date":
             self.update_status_lbl.setText("Up to date")
@@ -705,6 +779,57 @@ class MaintenanceWizard(QWidget):
         self.release_notes_btn.setVisible(is_safe_web_url(status.release_notes_url))
         if self.stack.currentIndex() == 1:
             self.action_btn.setEnabled(status.status == "update_available")
+
+    def _start_framework_update(self) -> None:
+        if self._update_status is None or not self._update_status.framework_update_available:
+            return
+        self._active_op_kind = "framework"
+        self._active_return_page = 1
+        if self._needs_elevation():
+            self._enter_progress_page(
+                "Updating Maintenance Tool",
+                "Waiting for administrator approval and updating PackWrx framework...",
+                indeterminate=True,
+            )
+            worker = _ElevateOpWorker(["--apply-framework-update", "--silent", "--dir", str(self.install_dir)])
+            worker.finished_code.connect(self._on_elevated_op_done)
+            self._op_worker = worker
+            worker.start()
+            return
+        self._enter_progress_page("Updating Maintenance Tool", "Downloading and applying PackWrx framework update...")
+        worker = _ApplyFrameworkUpdateWorker(self.install_dir, self._update_status)
+        worker.progress.connect(self.progress_page.set_progress)
+        worker.log.connect(self.progress_page.append_log)
+        worker.finished_result.connect(self._on_op_finished)
+        self._op_worker = worker
+        worker.start()
+
+    def _relaunch_maintenance_updates(self) -> None:
+        receipt = InstallReceipt.load(self.install_dir)
+        exe_str = (receipt.uninstallerPath or receipt.updaterPath) if receipt else ""
+        exe = Path(exe_str) if exe_str else None
+        if exe is None or not exe.is_file():
+            return
+        cmd = [str(exe), "--maintenance", "--view", "updates", "--dir", str(self.install_dir)]
+        try:
+            if os.name == "nt":
+                subprocess.Popen(
+                    cmd,
+                    cwd=str(self.install_dir),
+                    creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+                    close_fds=True,
+                )
+            else:
+                subprocess.Popen(
+                    cmd,
+                    cwd=str(self.install_dir),
+                    start_new_session=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                )
+        except OSError:
+            pass
 
     def _open_release_notes(self) -> None:
         if self._update_status and is_safe_web_url(self._update_status.release_notes_url):
@@ -839,17 +964,18 @@ class MaintenanceWizard(QWidget):
             self._sync_footer()
             return
         if rc == 0:
-            self.progress_page.progress_bar.setValue(100)
-            msg = (
-                "Update installed successfully."
-                if self._active_op_kind == "update"
-                else "Component changes applied successfully."
-            )
+            self.progress_page.set_progress(100, "Complete")
+            if self._active_op_kind == "framework":
+                msg = "PackWrx Maintenance Tool updated successfully."
+            elif self._active_op_kind == "update":
+                msg = "Update installed successfully."
+            else:
+                msg = "Component changes applied successfully."
             self._on_op_finished(True, msg)
             return
         detail = err
         if not detail:
-            if self._active_op_kind == "update":
+            if self._active_op_kind in ("update", "framework"):
                 detail = str(load_updater_state(self.install_dir).get("lastError") or "")
             else:
                 detail = str(load_maintenance_state(self.install_dir).get("lastError") or "")
@@ -859,6 +985,11 @@ class MaintenanceWizard(QWidget):
     def _on_op_finished(self, ok: bool, message: str) -> None:
         self.progress_page.progress_bar.setRange(0, 100)
         if ok:
+            if self._active_op_kind == "framework" and self._preview_status is None:
+                self._refresh_home_summary()
+                self._relaunch_maintenance_updates()
+                self.close()
+                return
             self._refresh_home_summary()
             self._is_uninstalled = self._active_op_kind == "uninstall"
             self.done_title_lbl.setText(

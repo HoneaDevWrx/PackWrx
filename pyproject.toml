@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "packwrx"
-version = "1.0.0"
+version = "1.1.0"
 description = "Modern, Pure-Python cross-platform installer framework with JSON manifests, custom Qt6 themes, custom pages, Python install hooks, and single-file bundling for Windows and Linux."
 readme = "README.md"
 requires-python = ">=3.11"

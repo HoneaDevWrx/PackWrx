@@ -548,7 +548,7 @@ def test_updater_state_user_fallback_and_lock_released_before_installer_delegati
 
     lock_free_during_subproc = []
 
-    def fake_run(args, check=False):
+    def fake_run(args, check=False, **_kwargs):
         with acquire_install_lock("com.example.ro", scope="machine", timeout_sec=0.2):
             lock_free_during_subproc.append(True)
         return type("P", (), {"returncode": 0})()

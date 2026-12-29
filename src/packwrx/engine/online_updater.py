@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from packwrx import __version__
 from packwrx.engine.elevation import is_dir_writable_by_current_user
 from packwrx.engine.hooks import InstallContext
 from packwrx.engine.os_integration import close_running_processes, is_any_process_running
@@ -25,6 +26,7 @@ from packwrx.engine.remote import (
     RuntimeCredentials,
     create_remote_client,
     select_asset,
+    select_framework_installer,
 )
 from packwrx.engine.security import acquire_install_lock, redact_secrets, unseal_secret_payload
 from packwrx.engine.updater import is_newer_version
@@ -49,6 +51,10 @@ class AppUpdateStatus:
     checked_at_utc: str = ""
     install_dir: Path | None = None
     scope: str = "user"
+    current_packwrx_version: str = ""
+    latest_packwrx_version: str | None = None
+    framework_update_available: bool = False
+    framework_asset: RemoteAssetSpec | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -66,6 +72,10 @@ class AppUpdateStatus:
             "checkedAtUtc": self.checked_at_utc,
             "installDir": str(self.install_dir) if self.install_dir else "",
             "scope": self.scope,
+            "currentPackwrxVersion": self.current_packwrx_version,
+            "latestPackwrxVersion": self.latest_packwrx_version,
+            "frameworkUpdateAvailable": self.framework_update_available,
+            "frameworkAsset": asdict(self.framework_asset) if self.framework_asset else None,
         }
 
 
@@ -280,11 +290,18 @@ def check_installed_app_update(
     asset = select_asset(remote, manifest.online.asset_preference)
     pkg_updates = _compute_package_updates(manifest, receipt, remote)
     app_newer = is_newer_version(cur_ver, remote.version)
+    cur_fw_ver = receipt.packwrxVersion if receipt and receipt.packwrxVersion else __version__
+    fw_asset = select_framework_installer(remote)
+    fw_newer = bool(
+        remote.packwrx_version
+        and fw_asset is not None
+        and is_newer_version(cur_fw_ver, remote.packwrx_version)
+    )
 
     state = load_updater_state(inst_dir)
     skipped_ver = str(state.get("skippedVersion") or "").strip().lstrip("vV")
 
-    if asset is None and not pkg_updates:
+    if asset is None and not pkg_updates and not fw_newer:
         state.update(
             {
                 "lastCheckedUtc": now_utc,
@@ -307,9 +324,13 @@ def check_installed_app_update(
             checked_at_utc=now_utc,
             install_dir=inst_dir,
             scope=scope,
+            current_packwrx_version=cur_fw_ver,
+            latest_packwrx_version=remote.packwrx_version,
+            framework_update_available=False,
+            framework_asset=fw_asset,
         )
 
-    if not app_newer and not pkg_updates:
+    if not app_newer and not pkg_updates and not fw_newer:
         state.update(
             {
                 "lastCheckedUtc": now_utc,
@@ -332,9 +353,13 @@ def check_installed_app_update(
             checked_at_utc=now_utc,
             install_dir=inst_dir,
             scope=scope,
+            current_packwrx_version=cur_fw_ver,
+            latest_packwrx_version=remote.packwrx_version,
+            framework_update_available=False,
+            framework_asset=fw_asset,
         )
 
-    if not ignore_skipped and skipped_ver and skipped_ver == remote.version.strip().lstrip("vV"):
+    if not ignore_skipped and skipped_ver and skipped_ver == remote.version.strip().lstrip("vV") and not fw_newer:
         state.update(
             {
                 "lastCheckedUtc": now_utc,
@@ -357,6 +382,10 @@ def check_installed_app_update(
             checked_at_utc=now_utc,
             install_dir=inst_dir,
             scope=scope,
+            current_packwrx_version=cur_fw_ver,
+            latest_packwrx_version=remote.packwrx_version,
+            framework_update_available=fw_newer,
+            framework_asset=fw_asset,
         )
 
     state.update(
@@ -368,6 +397,18 @@ def check_installed_app_update(
         }
     )
     save_updater_state(inst_dir, state)
+    if fw_newer and not app_newer and not pkg_updates:
+        msg = (
+            f"PackWrx Maintenance Tool v{remote.packwrx_version} is available "
+            f"(installed: v{cur_fw_ver})."
+        )
+    elif fw_newer:
+        msg = (
+            f"PackWrx Maintenance Tool v{remote.packwrx_version} (installed: v{cur_fw_ver}) and "
+            f"{manifest.app.effective_display_name} v{remote.version} (installed: v{cur_ver}) are available."
+        )
+    else:
+        msg = f"{manifest.app.effective_display_name} v{remote.version} is available (installed: v{cur_ver})."
     return AppUpdateStatus(
         status="update_available",
         app_id=manifest.app.id,
@@ -377,11 +418,109 @@ def check_installed_app_update(
         release_notes_url=remote.release_notes_url,
         asset=asset,
         package_updates=pkg_updates,
-        message=f"{manifest.app.effective_display_name} v{remote.version} is available (installed: v{cur_ver}).",
+        message=msg,
         checked_at_utc=now_utc,
         install_dir=inst_dir,
         scope=scope,
+        current_packwrx_version=cur_fw_ver,
+        latest_packwrx_version=remote.packwrx_version,
+        framework_update_available=fw_newer,
+        framework_asset=fw_asset,
     )
+
+
+def apply_framework_update(
+    install_dir: str | Path,
+    status: AppUpdateStatus | None = None,
+    progress_cb: Callable[[int, str], None] | None = None,
+    log_cb: Callable[[str], None] | None = None,
+) -> tuple[bool, str]:
+    """Download, verify, and apply only the PackWrx installer/maintenance framework update."""
+    inst_dir = Path(install_dir).resolve()
+    manifest_path = inst_dir / ".packwrx" / "manifest.json"
+    if not manifest_path.is_file():
+        return False, f"PackWrx metadata not found at {manifest_path}"
+
+    manifest = PackWrxManifest.from_file(manifest_path)
+    receipt = InstallReceipt.load(inst_dir)
+    scope = receipt.scope if receipt else manifest.install.scope
+    plat = receipt.platform if receipt and receipt.platform else ("windows" if os.name == "nt" else "linux")
+
+    temp_dl_dir = Path(tempfile.mkdtemp(prefix="packwrx-fw-upd-"))
+    if os.name != "nt":
+        os.chmod(temp_dl_dir, 0o700)
+
+    delegated_installer: Path | None = None
+    target_fw_ver: str | None = None
+
+    try:
+        with acquire_install_lock(manifest.app.id, scope=scope):
+            cur_status = status or check_installed_app_update(inst_dir, ignore_skipped=True, platform_name=plat)
+            if not cur_status.framework_update_available or cur_status.framework_asset is None:
+                return True, f"PackWrx Maintenance Tool v{cur_status.current_packwrx_version or __version__} is already up to date."
+
+            creds = load_installed_credentials(inst_dir, manifest, scope=scope)
+            client = create_remote_client(manifest.online, creds)
+
+            def _dl_progress(rec: int, tot: int, name: str) -> None:
+                if progress_cb and tot > 0:
+                    progress_cb(min(55, int((rec / tot) * 55)), f"Downloading {name}...")
+
+            fw_asset = cur_status.framework_asset
+            if progress_cb:
+                progress_cb(5, f"Downloading {fw_asset.file_name}...")
+            if log_cb:
+                log_cb(f"Downloading PackWrx framework update from {fw_asset.file_name}...")
+            downloaded = client.download_file(
+                location=fw_asset.location,
+                dest_dir=temp_dl_dir,
+                file_name=fw_asset.file_name,
+                expected_sha256=fw_asset.sha256,
+                expected_size=fw_asset.size_bytes,
+                progress_cb=_dl_progress,
+            )
+            if os.name != "nt":
+                os.chmod(downloaded, 0o755)
+            delegated_installer = downloaded
+            target_fw_ver = cur_status.latest_packwrx_version
+
+        # Run outside acquire_install_lock to prevent child self-deadlock
+        if delegated_installer is not None:
+            cmd = [
+                str(delegated_installer),
+                "--update-framework-only",
+                "--silent",
+                "--dir",
+                str(inst_dir),
+            ]
+            if progress_cb:
+                progress_cb(70, "Updating PackWrx Maintenance Tool...")
+            if log_cb:
+                log_cb("Applying verified PackWrx framework update...")
+            proc = subprocess.run(
+                cmd,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                check=False,
+            )
+            if proc.returncode != 0:
+                err_msg = f"Framework updater exited with code {proc.returncode}."
+                state = load_updater_state(inst_dir)
+                state.update({"lastStatus": "error", "lastError": err_msg})
+                save_updater_state(inst_dir, state)
+                return False, err_msg
+            ok_msg = f"Updated PackWrx Maintenance Tool to v{target_fw_ver}."
+            if progress_cb:
+                progress_cb(100, ok_msg)
+            return True, ok_msg
+        return False, "Unexpected framework updater state."
+    except Exception as exc:
+        err_msg = redact_secrets(str(exc), list(manifest.online.auth.secret_values()))
+        state = load_updater_state(inst_dir)
+        state.update({"lastStatus": "error", "lastError": err_msg})
+        save_updater_state(inst_dir, state)
+        return False, f"Framework update failed: {err_msg}"
+    finally:
+        shutil.rmtree(temp_dl_dir, ignore_errors=True)
 
 
 def apply_installed_app_update(
@@ -409,6 +548,7 @@ def apply_installed_app_update(
     delegated_installer: Path | None = None
     delegated_was_running = False
     delegated_version: str | None = None
+    delegated_framework_only = False
 
     try:
         with acquire_install_lock(manifest.app.id, scope=scope):
@@ -416,151 +556,213 @@ def apply_installed_app_update(
             if cur_status.status != "update_available":
                 return (cur_status.status in ("up_to_date", "skipped"), cur_status.message)
 
-            was_running = is_any_process_running(manifest.payload.close_processes, install_dir=inst_dir)
-            if scheduled and manifest.online.auto_update.defer_if_running and was_running:
-                return True, "deferred_running"
-
-            if cur_status.asset is None:
-                return False, f"No downloadable update package found for platform '{plat}'."
-
-            creds = load_installed_credentials(inst_dir, manifest, scope=scope)
-            client = create_remote_client(manifest.online, creds)
-
-            def _dl_progress(rec: int, tot: int, name: str) -> None:
-                if progress_cb and tot > 0:
-                    pct = min(45, int((rec / tot) * 45))
-                    progress_cb(pct, f"Downloading {name}...")
-
-            if progress_cb:
-                progress_cb(5, f"Downloading {cur_status.asset.file_name}...")
-            downloaded = client.download_file(
-                location=cur_status.asset.location,
-                dest_dir=temp_dl_dir,
-                file_name=cur_status.asset.file_name,
-                expected_sha256=cur_status.asset.sha256,
-                expected_size=cur_status.asset.size_bytes,
-                progress_cb=_dl_progress,
+            cur_ver = receipt.version if receipt and receipt.version else manifest.app.version
+            app_or_pkg_newer = bool(
+                (cur_status.latest_version and is_newer_version(cur_ver, cur_status.latest_version))
+                or cur_status.package_updates
+            )
+            use_framework_installer = bool(
+                cur_status.framework_update_available and cur_status.framework_asset is not None
             )
 
-            low_name = downloaded.name.lower()
-            if cur_status.asset.kind == "installer" or low_name.endswith((".exe", ".run")):
+            was_running = is_any_process_running(manifest.payload.close_processes, install_dir=inst_dir)
+            if (
+                not (use_framework_installer and not app_or_pkg_newer)
+                and scheduled
+                and manifest.online.auto_update.defer_if_running
+                and was_running
+            ):
+                return True, "deferred_running"
+
+            if use_framework_installer and cur_status.framework_asset is not None:
+                creds = load_installed_credentials(inst_dir, manifest, scope=scope)
+                client = create_remote_client(manifest.online, creds)
+
+                def _fw_dl_progress(rec: int, tot: int, name: str) -> None:
+                    if progress_cb and tot > 0:
+                        pct = min(45, int((rec / tot) * 45))
+                        progress_cb(pct, f"Downloading {name}...")
+
+                fw_asset = cur_status.framework_asset
+                if progress_cb:
+                    progress_cb(5, f"Downloading {fw_asset.file_name}...")
+                downloaded = client.download_file(
+                    location=fw_asset.location,
+                    dest_dir=temp_dl_dir,
+                    file_name=fw_asset.file_name,
+                    expected_sha256=fw_asset.sha256,
+                    expected_size=fw_asset.size_bytes,
+                    progress_cb=_fw_dl_progress,
+                )
                 if os.name != "nt":
                     os.chmod(downloaded, 0o755)
                 delegated_installer = downloaded
                 delegated_was_running = was_running
-                delegated_version = cur_status.latest_version
+                delegated_version = (
+                    cur_status.latest_version if app_or_pkg_newer else cur_status.latest_packwrx_version
+                )
+                delegated_framework_only = not app_or_pkg_newer
             else:
-                # Direct payload archive replacement via InstallEngine (plus any selected remote component updates)
-                from packwrx.engine.installer import InstallEngine
+                if cur_status.asset is None:
+                    return False, f"No downloadable update package found for platform '{plat}'."
 
-                temp_bundle = temp_dl_dir / "bundle"
-                shutil.copytree(inst_dir / ".packwrx", temp_bundle, dirs_exist_ok=True)
-                uninst_stage = temp_bundle / "uninstaller"
-                uninst_stage.mkdir(parents=True, exist_ok=True)
-                for bin_cand in (
-                    receipt.uninstallerPath if receipt else "",
-                    receipt.updaterPath if receipt else "",
-                ):
-                    if bin_cand:
-                        bp = Path(bin_cand)
-                        if bp.is_file():
-                            shutil.copy2(bp, uninst_stage / bp.name)
+                creds = load_installed_credentials(inst_dir, manifest, scope=scope)
+                client = create_remote_client(manifest.online, creds)
 
-                selected = (
-                    set(receipt.selectedComponents)
-                    if receipt is not None
-                    else {c.id for c in manifest.packages if c.required or c.default_selected}
+                def _dl_progress(rec: int, tot: int, name: str) -> None:
+                    if progress_cb and tot > 0:
+                        pct = min(45, int((rec / tot) * 45))
+                        progress_cb(pct, f"Downloading {name}...")
+
+                if progress_cb:
+                    progress_cb(5, f"Downloading {cur_status.asset.file_name}...")
+                downloaded = client.download_file(
+                    location=cur_status.asset.location,
+                    dest_dir=temp_dl_dir,
+                    file_name=cur_status.asset.file_name,
+                    expected_sha256=cur_status.asset.sha256,
+                    expected_size=cur_status.asset.size_bytes,
+                    progress_cb=_dl_progress,
                 )
-                comp_downloads: dict[str, tuple[Path, str | None, str | None, str]] = {}
-                if manifest.packages and selected:
-                    try:
-                        remote_rel = client.fetch_manifest(plat)
-                        if (
-                            cur_status.latest_version
-                            and remote_rel.version.strip().lstrip("vV")
-                            != cur_status.latest_version.strip().lstrip("vV")
-                        ):
-                            raise RuntimeError(
-                                f"Remote manifest version changed mid-update "
-                                f"({cur_status.latest_version} -> {remote_rel.version}); retry update."
-                            )
-                        for comp in manifest.packages:
-                            if not comp.required and comp.id not in selected:
-                                continue
-                            rem_pkg = remote_rel.packages.get(comp.id)
-                            if rem_pkg is not None:
-                                comp_dl = client.download_file(
-                                    location=rem_pkg.asset.location,
-                                    dest_dir=temp_dl_dir,
-                                    file_name=rem_pkg.asset.file_name,
-                                    expected_sha256=rem_pkg.asset.sha256,
-                                    expected_size=rem_pkg.asset.size_bytes,
+
+                low_name = downloaded.name.lower()
+                if cur_status.asset.kind == "installer" or low_name.endswith((".exe", ".run")):
+                    if os.name != "nt":
+                        os.chmod(downloaded, 0o755)
+                    delegated_installer = downloaded
+                    delegated_was_running = was_running
+                    delegated_version = cur_status.latest_version
+                else:
+                    # Direct payload archive replacement via InstallEngine (plus any selected remote component updates)
+                    from packwrx.engine.installer import InstallEngine
+
+                    temp_bundle = temp_dl_dir / "bundle"
+                    shutil.copytree(inst_dir / ".packwrx", temp_bundle, dirs_exist_ok=True)
+                    uninst_stage = temp_bundle / "uninstaller"
+                    uninst_stage.mkdir(parents=True, exist_ok=True)
+                    for bin_cand in (
+                        receipt.uninstallerPath if receipt else "",
+                        receipt.updaterPath if receipt else "",
+                    ):
+                        if bin_cand:
+                            bp = Path(bin_cand)
+                            if bp.is_file():
+                                shutil.copy2(bp, uninst_stage / bp.name)
+
+                    selected = (
+                        set(receipt.selectedComponents)
+                        if receipt is not None
+                        else {c.id for c in manifest.packages if c.required or c.default_selected}
+                    )
+                    comp_downloads: dict[str, tuple[Path, str | None, str | None, str]] = {}
+                    if manifest.packages and selected:
+                        try:
+                            remote_rel = client.fetch_manifest(plat)
+                            if (
+                                cur_status.latest_version
+                                and remote_rel.version.strip().lstrip("vV")
+                                != cur_status.latest_version.strip().lstrip("vV")
+                            ):
+                                raise RuntimeError(
+                                    f"Remote manifest version changed mid-update "
+                                    f"({cur_status.latest_version} -> {remote_rel.version}); retry update."
                                 )
-                                comp_downloads[comp.id] = (comp_dl, comp.subpath, rem_pkg.asset.sha256, rem_pkg.version)
-                            elif comp.remote_path:
-                                comp_dl = client.download_file(
-                                    location=comp.remote_path,
-                                    dest_dir=temp_dl_dir,
-                                    file_name=Path(comp.remote_path).name,
-                                    expected_sha256=comp.sha256 or "",
-                                )
-                                comp_downloads[comp.id] = (
-                                    comp_dl,
-                                    comp.subpath,
-                                    comp.sha256,
-                                    comp.version or (cur_status.latest_version or manifest.app.version),
-                                )
-                            else:
-                                if comp.required:
+                            for comp in manifest.packages:
+                                if not comp.required and comp.id not in selected:
                                     continue
-                                raise FileNotFoundError(
-                                    f"Selected component '{comp.id}' is missing from remote manifest and has no remote_path."
-                                )
-                    except Exception as exc:
-                        secrets = [
-                            *manifest.online.auth.secret_values(),
-                            *(creds.secret_values() if creds is not None else []),
-                        ]
-                        safe_err = redact_secrets(str(exc), secrets)
-                        if log_cb:
-                            log_cb(f"Component update download failed (existing install preserved): {safe_err}")
-                        return False, f"Component update download failed: {safe_err}"
+                                rem_pkg = remote_rel.packages.get(comp.id)
+                                if rem_pkg is not None:
+                                    comp_dl = client.download_file(
+                                        location=rem_pkg.asset.location,
+                                        dest_dir=temp_dl_dir,
+                                        file_name=rem_pkg.asset.file_name,
+                                        expected_sha256=rem_pkg.asset.sha256,
+                                        expected_size=rem_pkg.asset.size_bytes,
+                                    )
+                                    comp_downloads[comp.id] = (comp_dl, comp.subpath, rem_pkg.asset.sha256, rem_pkg.version)
+                                elif comp.remote_path:
+                                    comp_dl = client.download_file(
+                                        location=comp.remote_path,
+                                        dest_dir=temp_dl_dir,
+                                        file_name=Path(comp.remote_path).name,
+                                        expected_sha256=comp.sha256 or "",
+                                    )
+                                    comp_downloads[comp.id] = (
+                                        comp_dl,
+                                        comp.subpath,
+                                        comp.sha256,
+                                        comp.version or (cur_status.latest_version or manifest.app.version),
+                                    )
+                                else:
+                                    if comp.required:
+                                        continue
+                                    raise FileNotFoundError(
+                                        f"Selected component '{comp.id}' is missing from remote manifest and has no remote_path."
+                                    )
+                        except Exception as exc:
+                            secrets = [
+                                *manifest.online.auth.secret_values(),
+                                *(creds.secret_values() if creds is not None else []),
+                            ]
+                            safe_err = redact_secrets(str(exc), secrets)
+                            if log_cb:
+                                log_cb(f"Component update download failed (existing install preserved): {safe_err}")
+                            return False, f"Component update download failed: {safe_err}"
 
-                updated_manifest = manifest.model_copy(deep=True)
-                if cur_status.latest_version:
-                    updated_manifest.app.version = cur_status.latest_version
-                updated_manifest.payload.sha256 = None
+                    updated_manifest = manifest.model_copy(deep=True)
+                    if cur_status.latest_version:
+                        updated_manifest.app.version = cur_status.latest_version
+                    updated_manifest.payload.sha256 = None
 
-                add_to_path = bool(receipt and receipt.pathEntries)
-                desktop_sc = bool(receipt and any(Path(s).parent.name.lower() == "desktop" for s in receipt.shortcuts))
+                    add_to_path = bool(receipt and receipt.pathEntries)
+                    desktop_sc = bool(receipt and any(Path(s).parent.name.lower() == "desktop" for s in receipt.shortcuts))
 
-                ctx = InstallContext(
-                    manifest=updated_manifest,
-                    bundle_dir=temp_bundle,
-                    install_dir=inst_dir,
-                    selected_components=selected,
-                    is_silent=True,
-                    is_autoupdate=True,
-                    add_to_path=add_to_path,
-                    create_desktop_shortcut=desktop_sc,
-                    platform=plat,
-                    scope=scope,
-                    enable_auto_update=bool(receipt.autoUpdateEnabled if receipt else manifest.online.auto_update.enabled),
-                    replace_existing_confirmed=True,
-                    remote_credentials=creds,
-                    persist_remote_credentials=True,
-                    pre_downloaded_payload=downloaded,
-                    pre_downloaded_components=comp_downloads,
-                    log_callback=log_cb,
-                    progress_callback=lambda pct, msg: progress_cb(45 + int(pct * 0.55), msg) if progress_cb else None,
-                )
-                engine = InstallEngine(updated_manifest, temp_bundle)
-                should_launch = bool(was_running and manifest.online.auto_update.relaunch_if_was_running)
-                engine.run_install(ctx, launch_after=should_launch, lock_held=True)
-                return True, f"Updated {manifest.app.effective_display_name} to v{cur_status.latest_version}."
+                    ctx = InstallContext(
+                        manifest=updated_manifest,
+                        bundle_dir=temp_bundle,
+                        install_dir=inst_dir,
+                        selected_components=selected,
+                        is_silent=True,
+                        is_autoupdate=True,
+                        add_to_path=add_to_path,
+                        create_desktop_shortcut=desktop_sc,
+                        platform=plat,
+                        scope=scope,
+                        enable_auto_update=bool(receipt.autoUpdateEnabled if receipt else manifest.online.auto_update.enabled),
+                        replace_existing_confirmed=True,
+                        remote_credentials=creds,
+                        persist_remote_credentials=True,
+                        pre_downloaded_payload=downloaded,
+                        pre_downloaded_components=comp_downloads,
+                        log_callback=log_cb,
+                        progress_callback=lambda pct, msg: progress_cb(45 + int(pct * 0.55), msg) if progress_cb else None,
+                    )
+                    engine = InstallEngine(updated_manifest, temp_bundle)
+                    should_launch = bool(was_running and manifest.online.auto_update.relaunch_if_was_running)
+                    engine.run_install(ctx, launch_after=should_launch, lock_held=True)
+                    return True, f"Updated {manifest.app.effective_display_name} to v{cur_status.latest_version}."
 
         # Run delegated installer OUTSIDE acquire_install_lock to prevent child self-deadlock
         if delegated_installer is not None:
+            if delegated_framework_only:
+                cmd = [
+                    str(delegated_installer),
+                    "--update-framework-only",
+                    "--silent",
+                    "--dir",
+                    str(inst_dir),
+                ]
+                if progress_cb:
+                    progress_cb(65, "Updating PackWrx Maintenance Tool...")
+                proc = subprocess.run(
+                    cmd,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    return False, f"Framework updater exited with code {proc.returncode}."
+                return True, f"Updated PackWrx Maintenance Tool to v{delegated_version}."
+
             if delegated_was_running:
                 close_running_processes(manifest.payload.close_processes, install_dir=inst_dir, log_cb=log_cb)
             cmd = [
@@ -587,7 +789,11 @@ def apply_installed_app_update(
                     cmd.extend(["--components", ""])
             if progress_cb:
                 progress_cb(60, "Running verified installer update...")
-            proc = subprocess.run(cmd, check=False)
+            proc = subprocess.run(
+                cmd,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                check=False,
+            )
             if proc.returncode != 0:
                 return False, f"Update installer exited with code {proc.returncode}."
             return True, f"Updated {manifest.app.effective_display_name} to v{delegated_version}."

@@ -53,6 +53,7 @@ def _check_command(rule: DependencyRule) -> tuple[bool, str]:
             capture_output=True,
             text=True,
             timeout=5,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             check=False,
         )
         out = (proc.stdout or "") + "\n" + (proc.stderr or "")

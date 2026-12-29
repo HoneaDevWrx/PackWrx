@@ -35,6 +35,7 @@ from packwrx.schema.manifest import PackWrxManifest
 from packwrx.themes.presets import ResolvedTheme, resolve_theme
 from packwrx.themes.stylesheet import build_stylesheet
 from packwrx.ui.assets import load_window_icon
+from packwrx.ui.style import apply_packwrx_style
 from packwrx.ui.pages import (
     CustomJsonPage,
     DependenciesPage,
@@ -135,10 +136,11 @@ class InstallerWizard(QWidget):
         self.setWindowIcon(load_window_icon(self.icon_path))
         self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.resize(860, 620)
-        self.setMinimumSize(780, 540)
+        self.resize(860, 610)
+        self.setMinimumSize(820, 560)
 
         self._build_ui()
+        apply_packwrx_style(self, self.theme)
         self.setStyleSheet(build_stylesheet(self.theme))
         self._update_nav_buttons()
 
@@ -709,6 +711,7 @@ class UninstallerWizard(QWidget):
         self.resize(760, 480)
 
         self._build_ui()
+        apply_packwrx_style(self, self.theme)
         self.setStyleSheet(build_stylesheet(self.theme))
         if auto_start:
             QTimer.singleShot(0, self._on_action)
@@ -737,6 +740,7 @@ class UninstallerWizard(QWidget):
             self.logo_path,
             None,
             ["Confirm", "Removing", "Complete"],
+            section_title="UNINSTALL",
         )
         body.addWidget(self.sidebar)
 
@@ -759,8 +763,7 @@ class UninstallerWizard(QWidget):
             f"{self.manifest.app.name} Removed",
             "All tracked files, shortcuts, and settings have been cleanly removed.",
         )
-        self.done_page.progress_bar.setValue(100)
-        self.done_page.status_label.setText("Uninstall complete.")
+        self.done_page.set_progress(100, "Uninstall complete.")
 
         self.stack.addWidget(self.confirm_page)
         self.stack.addWidget(self.progress_page)

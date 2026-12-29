@@ -1,15 +1,35 @@
-"""Modern Qt6 QSS stylesheet generator for PackWrx wizards."""
+"""Crisp modern Qt6 QSS stylesheet generator for PackWrx wizards.
+
+NOTE: QCheckBox::indicator and QRadioButton::indicator are intentionally omitted
+so PackWrxStyle (QProxyStyle) renders anti-aliased vector checkmarks and radio dots.
+"""
 
 from __future__ import annotations
+
+from PySide6.QtGui import QColor
 
 from packwrx.themes.presets import ResolvedTheme
 
 
+def _rgba(hex_color: str, alpha: float) -> str:
+    c = QColor(hex_color)
+    if not c.isValid():
+        return hex_color
+    return f"rgba({c.red()}, {c.green()}, {c.blue()}, {alpha:.2f})"
+
+
 def build_stylesheet(theme: ResolvedTheme) -> str:
-    """Build a crisp modern Qt stylesheet matching the resolved theme tokens."""
+    """Build a refined, flat modern Qt stylesheet matching the resolved theme tokens."""
     r = theme.corner_radius
-    btn_r = max(6, r - 3)
-    input_r = max(6, r - 4)
+    btn_r = max(6, r - 2)
+    input_r = max(6, r - 2)
+    danger_hover = "#F87171" if theme.is_light else "#DC2626"
+    pass_bg = _rgba(theme.success, 0.14)
+    warn_bg = _rgba(theme.warning, 0.14)
+    danger_bg = _rgba(theme.danger, 0.14)
+    accent_bg = _rgba(theme.accent_primary, 0.14)
+    muted_bg = _rgba(theme.text_muted, 0.12)
+
     return f"""
 QWidget {{
     color: {theme.text_primary};
@@ -32,7 +52,7 @@ QWidget {{
 }}
 
 #TitleBarLabel {{
-    color: {theme.text_secondary};
+    color: {theme.text_muted};
     font-size: 12px;
     font-weight: 600;
 }}
@@ -40,12 +60,12 @@ QWidget {{
 QPushButton#WindowControlBtn, QPushButton#WindowCloseBtn {{
     background-color: transparent;
     border: none;
-    border-radius: 6px;
+    border-radius: 5px;
     color: {theme.text_muted};
-    font-size: 14px;
-    font-weight: 600;
+    font-size: 13px;
+    font-weight: 500;
     min-width: 28px;
-    min-height: 26px;
+    min-height: 24px;
     padding: 0 6px;
 }}
 
@@ -76,6 +96,12 @@ QPushButton#WindowCloseBtn:hover {{
     border-bottom-right-radius: {r + 2}px;
 }}
 
+#BannerFrame {{
+    background-color: {theme.bg_surface};
+    border: 1px solid {theme.border};
+    border-radius: {r}px;
+}}
+
 #HeroCard, #GlassCard {{
     background-color: {theme.bg_surface};
     border: 1px solid {theme.border};
@@ -84,14 +110,42 @@ QPushButton#WindowCloseBtn:hover {{
 
 #HighlightCard {{
     background-color: {theme.bg_card};
+    border: 1px solid {theme.border};
+    border-radius: {btn_r}px;
+}}
+
+#CalloutWarning {{
+    background-color: {warn_bg};
+    border: 1px solid {theme.border};
+    border-left: 3px solid {theme.warning};
+    border-radius: {btn_r}px;
+}}
+
+#CalloutAccent {{
+    background-color: {theme.accent_subtle};
     border: 1px solid {theme.border_strong};
+    border-left: 3px solid {theme.accent_primary};
+    border-radius: {btn_r}px;
+}}
+
+#CalloutSuccess {{
+    background-color: {pass_bg};
+    border: 1px solid {theme.border};
+    border-left: 3px solid {theme.success};
+    border-radius: {btn_r}px;
+}}
+
+#MetaStrip {{
+    background-color: {theme.bg_surface};
+    border: 1px solid {theme.border};
     border-radius: {btn_r}px;
 }}
 
 #PageTitle {{
     color: {theme.text_primary};
-    font-size: 21px;
+    font-size: 20px;
     font-weight: 700;
+    letter-spacing: -0.2px;
 }}
 
 #PageSubtitle {{
@@ -100,10 +154,10 @@ QPushButton#WindowCloseBtn:hover {{
 }}
 
 #SectionHeading {{
-    color: {theme.accent_primary};
-    font-size: 12px;
+    color: {theme.text_muted};
+    font-size: 11px;
     font-weight: 700;
-    letter-spacing: 0.6px;
+    letter-spacing: 0.7px;
 }}
 
 #MutedLabel {{
@@ -113,30 +167,84 @@ QPushButton#WindowCloseBtn:hover {{
 
 #VersionPill {{
     background-color: {theme.bg_card};
-    border: 1px solid {theme.border_strong};
-    border-radius: 10px;
-    color: {theme.accent_primary};
-    font-size: 11px;
+    border: 1px solid {theme.border};
+    border-radius: 5px;
+    color: {theme.text_secondary};
+    font-family: Consolas, "Cascadia Mono", monospace;
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 6px;
+}}
+
+#StatusPillPass {{
+    background-color: {pass_bg};
+    color: {theme.success};
+    border: 1px solid {_rgba(theme.success, 0.30)};
+    border-radius: 5px;
+    font-size: 10.5px;
     font-weight: 700;
-    padding: 3px 9px;
+    padding: 2px 8px;
+}}
+
+#StatusPillOptional {{
+    background-color: {warn_bg};
+    color: {theme.warning};
+    border: 1px solid {_rgba(theme.warning, 0.30)};
+    border-radius: 5px;
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 8px;
+}}
+
+#StatusPillRequired {{
+    background-color: {danger_bg};
+    color: {theme.danger};
+    border: 1px solid {_rgba(theme.danger, 0.30)};
+    border-radius: 5px;
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 8px;
+}}
+
+#StatusPillAccent {{
+    background-color: {accent_bg};
+    color: {theme.accent_secondary};
+    border: 1px solid {_rgba(theme.accent_primary, 0.35)};
+    border-radius: 5px;
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 8px;
+}}
+
+#StatusPillMuted {{
+    background-color: {muted_bg};
+    color: {theme.text_muted};
+    border: 1px solid {theme.border};
+    border-radius: 5px;
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 8px;
 }}
 
 #StepItemActive {{
-    background-color: {theme.bg_card};
-    border: 1px solid {theme.accent_primary};
-    border-radius: 8px;
+    background-color: {theme.accent_subtle};
+    border: none;
+    border-left: 3px solid {theme.accent_primary};
+    border-radius: 6px;
 }}
 
 #StepItemDone {{
     background-color: transparent;
-    border: 1px solid transparent;
-    border-radius: 8px;
+    border: none;
+    border-left: 3px solid transparent;
+    border-radius: 6px;
 }}
 
 #StepItemPending {{
     background-color: transparent;
-    border: 1px solid transparent;
-    border-radius: 8px;
+    border: none;
+    border-left: 3px solid transparent;
+    border-radius: 6px;
 }}
 
 QLineEdit, QComboBox, QPlainTextEdit, QTextEdit {{
@@ -144,13 +252,18 @@ QLineEdit, QComboBox, QPlainTextEdit, QTextEdit {{
     color: {theme.text_primary};
     border: 1px solid {theme.border_strong};
     border-radius: {input_r}px;
-    padding: 7px 10px;
+    padding: 6px 10px;
     selection-background-color: {theme.accent_primary};
-    selection-color: #090D16;
+    selection-color: {theme.button_text};
 }}
 
 QLineEdit:focus, QComboBox:focus, QPlainTextEdit:focus, QTextEdit:focus {{
     border: 1px solid {theme.accent_primary};
+}}
+
+QLineEdit:read-only {{
+    color: {theme.text_secondary};
+    background-color: {theme.bg_sidebar};
 }}
 
 QComboBox::drop-down {{
@@ -158,42 +271,35 @@ QComboBox::drop-down {{
     width: 24px;
 }}
 
-QCheckBox {{
+QCheckBox, QRadioButton {{
     color: {theme.text_secondary};
-    spacing: 8px;
+    spacing: 10px;
     font-size: 13px;
+    padding: 2px 0;
 }}
 
-QCheckBox::indicator {{
-    width: 17px;
-    height: 17px;
-    border-radius: 5px;
-    border: 1px solid {theme.border_strong};
-    background-color: {theme.bg_input};
+QCheckBox:hover, QRadioButton:hover {{
+    color: {theme.text_primary};
 }}
 
-QCheckBox::indicator:checked {{
-    background-color: {theme.accent_primary};
-    border-color: {theme.accent_primary};
+QCheckBox:disabled, QRadioButton:disabled {{
+    color: {theme.text_muted};
 }}
 
 QPushButton#PrimaryButton {{
-    background-color: qlineargradient(
-        x1:0, y1:0, x2:1, y2:0,
-        stop:0 {theme.accent_gradient_start},
-        stop:1 {theme.accent_gradient_end}
-    );
+    background-color: {theme.accent_primary};
     color: {theme.button_text};
     border: 1px solid {theme.accent_primary};
     border-radius: {btn_r}px;
     font-size: 13px;
-    font-weight: 700;
-    padding: 8px 18px;
+    font-weight: 600;
+    padding: 7px 16px;
     min-height: 20px;
 }}
 
 QPushButton#PrimaryButton:hover {{
-    border-color: #FFFFFF;
+    background-color: {theme.accent_hover};
+    border-color: {theme.accent_hover};
 }}
 
 QPushButton#PrimaryButton:disabled {{
@@ -204,36 +310,47 @@ QPushButton#PrimaryButton:disabled {{
 
 QPushButton#SecondaryButton {{
     background-color: {theme.bg_card};
-    color: {theme.text_secondary};
+    color: {theme.text_primary};
     border: 1px solid {theme.border_strong};
     border-radius: {btn_r}px;
     font-size: 13px;
-    font-weight: 600;
-    padding: 8px 15px;
+    font-weight: 500;
+    padding: 7px 14px;
     min-height: 20px;
 }}
 
 QPushButton#SecondaryButton:hover {{
-    color: {theme.text_primary};
+    background-color: {theme.bg_surface};
     border-color: {theme.accent_primary};
+}}
+
+QPushButton#SecondaryButton:disabled {{
+    color: {theme.text_muted};
+    border-color: {theme.border};
 }}
 
 QPushButton#DangerButton {{
     background-color: {theme.danger};
     color: #FFFFFF;
-    border: none;
+    border: 1px solid {theme.danger};
     border-radius: {btn_r}px;
     font-size: 13px;
-    font-weight: 700;
-    padding: 8px 18px;
+    font-weight: 600;
+    padding: 7px 16px;
+    min-height: 20px;
+}}
+
+QPushButton#DangerButton:hover {{
+    background-color: {danger_hover};
+    border-color: {danger_hover};
 }}
 
 QPushButton#GhostLinkBtn {{
     background-color: transparent;
     border: none;
-    color: {theme.accent_primary};
+    color: {theme.accent_secondary};
     font-size: 12px;
-    font-weight: 600;
+    font-weight: 500;
     text-align: left;
     padding: 2px 0;
 }}
@@ -244,24 +361,16 @@ QPushButton#GhostLinkBtn:hover {{
 }}
 
 QProgressBar {{
-    background-color: {theme.bg_input};
-    border: 1px solid {theme.border};
-    border-radius: 7px;
-    height: 14px;
+    background-color: {theme.bg_card};
+    border: none;
+    border-radius: 4px;
+    height: 8px;
     text-align: center;
-    color: {theme.text_primary};
-    font-size: 11px;
-    font-weight: 700;
 }}
 
 QProgressBar::chunk {{
-    border-radius: 6px;
-    background-color: qlineargradient(
-        x1:0, y1:0, x2:1, y2:0,
-        stop:0 {theme.accent_gradient_start},
-        stop:0.5 {theme.accent_primary},
-        stop:1 {theme.accent_gradient_end}
-    );
+    border-radius: 4px;
+    background-color: {theme.accent_primary};
 }}
 
 QScrollArea {{
@@ -282,7 +391,7 @@ QScrollBar::handle:vertical {{
 }}
 
 QScrollBar::handle:vertical:hover {{
-    background: {theme.accent_primary};
+    background: {theme.text_muted};
 }}
 
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{

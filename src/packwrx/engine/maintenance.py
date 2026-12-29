@@ -301,7 +301,11 @@ def _run_delegated_installer(
         has_dt = any(Path(s).parent.name.lower() == "desktop" for s in receipt.shortcuts)
         cmd.append("--desktop-shortcut" if has_dt else "--no-desktop-shortcut")
         cmd.append("--auto-update" if receipt.autoUpdateEnabled else "--no-auto-update")
-    proc = subprocess.run(cmd, check=False)
+    proc = subprocess.run(
+        cmd,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        check=False,
+    )
     if proc.returncode != 0:
         return False, f"Component installer exited with code {proc.returncode}."
     return True, "Components updated successfully."

@@ -38,7 +38,10 @@ class RuntimeArgs:
     # Updater / maintenance flags
     check_updates: bool = False
     apply_update: bool = False
+    apply_framework_update: bool = False
+    update_framework_only: bool = False
     update_ui: bool = False
+    maintenance_view: str | None = None
     scheduled: bool = False
     notify: bool = False
     output_json: bool = False
@@ -164,8 +167,34 @@ def parse_runtime_args(argv: list[str]) -> RuntimeArgs:
             parsed.check_updates = True
         elif low in ("--apply-update",):
             parsed.apply_update = True
+        elif low in ("--apply-framework-update",):
+            parsed.apply_framework_update = True
+        elif low in ("--update-framework-only",):
+            parsed.update_framework_only = True
         elif low in ("--update-ui",):
             parsed.update_ui = True
+        elif low.startswith("--view="):
+            val = arg.split("=", 1)[1].strip('"').lower()
+            if val in ("home", "updates", "components", "uninstall"):
+                parsed.maintenance_view = val
+            else:
+                parsed.parse_errors.append(
+                    f"Invalid --view value '{val}'. Expected 'home', 'updates', 'components', or 'uninstall'."
+                )
+        elif low == "--view":
+            if i + 1 >= len(argv):
+                parsed.parse_errors.append(
+                    "Missing value for --view. Expected 'home', 'updates', 'components', or 'uninstall'."
+                )
+            else:
+                i += 1
+                val = argv[i].strip('"').lower()
+                if val in ("home", "updates", "components", "uninstall"):
+                    parsed.maintenance_view = val
+                else:
+                    parsed.parse_errors.append(
+                        f"Invalid --view value '{val}'. Expected 'home', 'updates', 'components', or 'uninstall'."
+                    )
         elif low in ("--scheduled",):
             parsed.scheduled = True
         elif low in ("--notify",):

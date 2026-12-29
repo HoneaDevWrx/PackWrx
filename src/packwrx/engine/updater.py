@@ -341,7 +341,11 @@ def install_update(
             except Exception:
                 pass
 
-        proc = subprocess.run(args, check=False)
+        proc = subprocess.run(
+            args,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            check=False,
+        )
         if proc.returncode != 0:
             return (False, f"Installer exited with code {proc.returncode}.")
         return (True, f"Updated PackWrx cleanly to {res.latest_version}.")

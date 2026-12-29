@@ -26,7 +26,6 @@ _TERMINAL_FLAGS = {
     "--status",
     "--check-updates",
     "--apply-update",
-    "--update-ui",
     "--json",
     "--uninstall",
     "-h",
@@ -79,6 +78,9 @@ def _ensure_windows_console_for_terminal(raw_argv: list[str], *, force_console: 
 
         has_redirect = any(_is_valid_handle(sid) for sid in (STD_OUTPUT_HANDLE, STD_ERROR_HANDLE, STD_INPUT_HANDLE))
         if not has_redirect:
+            low_args = {a.lower() for a in raw_argv}
+            if "--scheduled" in low_args or "--silent" in low_args:
+                return
             if not force_console and not _needs_windows_console(raw_argv):
                 return
             kernel32.AttachConsole(ATTACH_PARENT_PROCESS)
@@ -171,6 +173,7 @@ def main(argv: list[str] | None = None) -> int:
             "  --list-components        Display product component catalog and exit\n"
             "  --replace-existing       Confirm removing and replacing prior installation\n"
             "  --no-replace             Abort if a prior installation exists\n"
+            "  --update-framework-only  Refresh only the PackWrx installer/maintenance framework\n"
             "  --auto-update            Enable periodic update checks (or --no-auto-update)\n"
             "  --add-to-path            Add installation directory to PATH\n"
             "  --no-add-to-path         Skip adding to PATH\n"
@@ -242,6 +245,37 @@ def main(argv: list[str] | None = None) -> int:
         from packwrx.ui.wizard import run_gui_installer
 
         return run_gui_installer(manifest, bundle_dir, args, resume_state=state)
+
+    if args.update_framework_only:
+        target_dir = Path(args.install_dir).resolve() if args.install_dir else Path.cwd().resolve()
+        receipt = InstallReceipt.load(target_dir)
+        scope = receipt.scope if receipt and receipt.scope else manifest.install.scope
+        from packwrx.engine.elevation import is_dir_writable_by_current_user
+
+        if (scope == "machine" or not is_dir_writable_by_current_user(target_dir)) and not is_elevated():
+            try:
+                return relaunch_elevated(
+                    raw_argv,
+                    gui_mode=False,
+                    silent=True,
+                    entry_module="packwrx.runtime.entry",
+                )
+            except Exception as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 1
+        try:
+            from packwrx.engine.installer import InstallEngine
+
+            engine = InstallEngine(manifest, bundle_dir)
+            engine.run_framework_update(
+                target_dir,
+                platform_name="windows" if os.name == "nt" else "linux",
+                log_cb=None if args.silent else (lambda m: print(f"[PackWrx] {m}", flush=True)),
+            )
+            return 0
+        except Exception as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
 
     if args.uninstall:
         target_dir = Path(args.install_dir) if args.install_dir else Path.cwd()

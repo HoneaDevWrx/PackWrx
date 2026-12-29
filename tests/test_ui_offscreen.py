@@ -53,12 +53,14 @@ def test_wizard_renders_all_presets_offscreen(tmp_path: Path, preset: str) -> No
 
     assert wizard.stack.count() >= 4
     welcome_texts = [lbl.text() for lbl in wizard.welcome_page.findChildren(QLabel)]
-    assert "Fast" in welcome_texts
-    assert "Modern" in welcome_texts
     combined_welcome = "\n".join(welcome_texts)
+    assert "WHAT'S INCLUDED" not in combined_welcome
+    assert "✦" not in combined_welcome
     assert "Scope:" not in combined_welcome
     assert "Offline Bundle" not in combined_welcome
     assert "Online (" not in combined_welcome
+    assert f"Install App-{preset}" in combined_welcome
+    assert "PackWrxStyle" in type(app.style()).__name__
     # Navigate forward to custom page and collect values
     for i in range(wizard.stack.count() - 2):
         wizard.stack.setCurrentIndex(i)
